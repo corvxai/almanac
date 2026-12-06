@@ -52,6 +52,8 @@ _RESPONSE_METADATA_KEYS = frozenset(
         "encrypted_content", "encrypted_index", "tool_use_id", "tool_call_id", "call_id",
         # The Sub41 gateway's normalised completion: text is in `output`.
         "finishReason", "upstreamId", "costMicro", "providerCostMicro", "balanceAfterMicro",
+        # Cited hostnames describe sources; the agent did not read them as text.
+        "citationHosts",
     }
 )
 
@@ -93,6 +95,10 @@ def _joined_strings(value: Any, skip_keys: frozenset[str] = frozenset()) -> str:
     return ("\n".join(head))[:half] + "\n" + ("\n".join(reversed(tail)))[-(half - 1):]
 
 
+# Request fields that name the call rather than say anything: a model id such
+# as "openai/gpt-5:online" must not count as question words.
+_PROMPT_METADATA_KEYS = frozenset({"provider", "model", "role"})
+
 _SOURCE_URL_KEYS = frozenset({"url", "uri", "citations"})
 
 
@@ -118,6 +124,22 @@ def _source_url_count(raw_response: Any) -> int:
         elif isinstance(item, list):
             stack.extend((key, v) for v in item)
     return len(urls)
+
+
+def _web_search_requests(raw_response: Any) -> int:
+    """Web searches the provider reported running for this call: the Sub41
+    gateway's `webSearchRequests`, or OpenRouter's
+    `usage.server_tool_use_details.web_search_requests` on a direct call."""
+    if not isinstance(raw_response, dict):
+        return 0
+    reported = raw_response.get("webSearchRequests")
+    if reported is None:
+        usage = raw_response.get("usage")
+        details = usage.get("server_tool_use_details") if isinstance(usage, dict) else None
+        reported = details.get("web_search_requests") if isinstance(details, dict) else None
+    if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        return reported
+    return 0
 
 
 def build_provider_call_record(
@@ -165,7 +187,9 @@ def build_provider_call_record(
         data_freshness=now,
     )
     usage_meta, provider_usage_raw = ProviderGateway._normalise_usage(raw_response)
-    model = _extract_model(params, raw_response)
+    # What was actually sent upstream when the caller knows it; params otherwise.
+    sent = params if prompt_source is None else prompt_source
+    model = _extract_model(sent if isinstance(sent, dict) else params, raw_response)
     if usage_meta is not None and usage_meta.cost is None:
         est = estimate_cost_usd(provider_id, model, usage_meta, provider_usage_raw)
         if est is not None:
@@ -187,12 +211,12 @@ def build_provider_call_record(
         raw_response_hash=raw_hash,
         latency_ms=latency_ms,
         cost_units=cost_units,
-        # What was actually sent upstream when the caller knows it; params otherwise.
-        prompt_text=_joined_strings(params if prompt_source is None else prompt_source),
+        prompt_text=_joined_strings(sent, _PROMPT_METADATA_KEYS),
         # All text the agent received: every content block, tool or search
         # result, reasoning trace and citation, not just the first completion.
         response_text=_joined_strings(raw_response, _RESPONSE_METADATA_KEYS),
         source_url_count=_source_url_count(raw_response),
+        web_search_requests=_web_search_requests(raw_response),
     )
 
 

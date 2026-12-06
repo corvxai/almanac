@@ -83,7 +83,7 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 import numpy as np
 from tabulate import tabulate
@@ -200,6 +200,17 @@ CLUSTER_ENFORCE_FROM = datetime(2026, 11, 12, 0, 0, 0, tzinfo=timezone.utc)
 # redistributed. 0 turns it off. Mirrored in the gateway port.
 CLUSTER_PENALTY_PCT = 0.0
 
+# No-research skill-pool gate. A miner whose capped window has at least
+# RESEARCH_GATE_MIN_CHECKED_ROWS rows with trace checks, and more than
+# RESEARCH_GATE_MAX_FLAGGED_SHARE of them flagged researchCallMissing (or
+# submitted as the checks' error form), has no skill claim: it keeps its
+# allowance share. Applied after the one-claim-per-cluster split, so a barred
+# member still counts in its cluster's divisor. Mirrors the gateway's
+# scoring.ts (RESEARCH_GATE_*); change both and regenerate the parity fixture.
+RESEARCH_GATE_MIN_CHECKED_ROWS = 30
+RESEARCH_GATE_MAX_FLAGGED_SHARE = 0.5
+RESEARCH_GATE_ENFORCED = True
+
 # Edge is centered at 0 (matching the market). The raw Brier-difference / PnL
 # blend is only a few hundredths in practice; mapping it through (x+1)/2 used
 # to pin every miner near 0.5. Gain 10 saturates the pillar at a 0.10 blended
@@ -248,6 +259,30 @@ class _Record:
     market_id: Optional[str] = None  # orchestrator market id; clustering key
 
 
+def _trace_checks(item) -> Optional[dict[str, Any]]:
+    """The row's trace checks as a dict, or None when the validator sent none."""
+    validation = getattr(item, "predictionValidation", None)
+    if validation is None:
+        return None
+    if isinstance(validation, dict):
+        checks = validation.get("traceChecks")
+    else:
+        checks = getattr(validation, "traceChecks", None)
+    return checks if isinstance(checks, dict) else None
+
+
+def _research_flagged(checks: dict[str, Any]) -> bool:
+    """Counts against research: flagged, or the checks could not run."""
+    error = checks.get("error")
+    return checks.get("researchCallMissing") is True or (isinstance(error, str) and error != "")
+
+
+def _research_eligible(checked: int, flagged: int) -> bool:
+    if checked < RESEARCH_GATE_MIN_CHECKED_ROWS:
+        return True
+    return flagged / checked <= RESEARCH_GATE_MAX_FLAGGED_SHARE
+
+
 def score_agent_predictions(
     *,
     metagraph,
@@ -257,6 +292,7 @@ def score_agent_predictions(
     return_pre_pareto: bool = False,
     cluster_enforce: Optional[bool] = None,
     cluster_penalty_pct: Optional[float] = None,
+    research_gate_enforce: Optional[bool] = None,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray, list[str], np.ndarray, dict]:
     """Return forecasting slice shares from orchestrator ``scored-predictions`` rows.
 
@@ -270,11 +306,14 @@ def score_agent_predictions(
     followed by a cluster report: ``cluster_id`` (smallest UID of the
     miner's duplicate-agent cluster, -1 when it has none), ``cluster_size``
     (1 when it has none), both aligned to the metagraph, ``enforced``, and
-    ``penalty_pct`` (the cluster penalty applied; 0 when not enforced).
+    ``penalty_pct`` (the cluster penalty applied; 0 when not enforced),
+    ``research_eligible`` (bool per miner, aligned to the metagraph) and
+    ``research_enforced``.
 
     ``cluster_enforce`` overrides the ``CLUSTER_ENFORCE_FROM`` date check
     (simulation and tests). ``None`` compares ``now`` against that date.
-    ``cluster_penalty_pct`` likewise overrides ``CLUSTER_PENALTY_PCT``.
+    ``cluster_penalty_pct`` likewise overrides ``CLUSTER_PENALTY_PCT``, and
+    ``research_gate_enforce`` overrides ``RESEARCH_GATE_ENFORCED``.
     """
     _validate_weights()
     if cluster_penalty_pct is None:
@@ -302,13 +341,14 @@ def score_agent_predictions(
             n,
         )
 
-    # Attributable rows per miner: (scored_at, record-or-None, invalid_flag).
-    # record is None for invalid-flagged and unparseable rows; both stay in
-    # the capped population so the invalid-rate gate and the scored pillars
-    # always observe the same window.
-    rows_by_idx: list[list[tuple[datetime, Optional[_Record], bool]]] = [
-        [] for _ in range(n)
-    ]
+    # Attributable rows per miner: (scored_at, record-or-None, invalid_flag,
+    # trace-checks-or-None). record is None for invalid-flagged and
+    # unparseable rows; both stay in the capped population so the
+    # invalid-rate gate, the research gate and the scored pillars always
+    # observe the same window.
+    rows_by_idx: list[
+        list[tuple[datetime, Optional[_Record], bool, Optional[dict[str, Any]]]]
+    ] = [[] for _ in range(n)]
     last_predicted_by_idx: list[Optional[datetime]] = [None for _ in range(n)]
     dropped_hotkey = 0
 
@@ -345,10 +385,13 @@ def score_agent_predictions(
             if prev is None or last_predicted > prev:
                 last_predicted_by_idx[idx] = last_predicted
 
+        checks = _trace_checks(item)
         if getattr(item, "predictionIsInvalid", None) is True:
-            rows_by_idx[idx].append((scored_at, None, True))
+            rows_by_idx[idx].append((scored_at, None, True, checks))
             continue
-        rows_by_idx[idx].append((scored_at, _parse_record(item, scored_at=scored_at), False))
+        rows_by_idx[idx].append(
+            (scored_at, _parse_record(item, scored_at=scored_at), False, checks)
+        )
 
     # Diagnostics + outputs, aligned to metagraph idx.
     scores = np.zeros(n, dtype=float)
@@ -365,6 +408,9 @@ def score_agent_predictions(
     total_in_window = np.zeros(n, dtype=int)
     invalid_in_window = np.zeros(n, dtype=int)
     records_by_idx: list[list[_Record]] = [[] for _ in range(n)]
+    research_eligible_by_idx = np.ones(n, dtype=bool)
+    research_checked_by_idx = np.zeros(n, dtype=int)
+    research_flagged_by_idx = np.zeros(n, dtype=int)
 
     gated_invalid = 0
     gated_sample = 0
@@ -384,12 +430,20 @@ def score_agent_predictions(
         rows.sort(key=lambda t: t[0], reverse=True)
         rows = rows[:MAX_EVENTS_PER_MINER]
         total = len(rows)
-        invalid = sum(1 for _, _, inv in rows if inv)
+        invalid = sum(1 for _, _, inv, _ in rows if inv)
         total_in_window[idx] = total
         invalid_in_window[idx] = invalid
 
-        recs = [r for _, r, _ in rows if r is not None]
+        recs = [r for _, r, _, _ in rows if r is not None]
         records_by_idx[idx] = recs
+
+        # Over the same capped window, before any gate, as scoring.ts does.
+        checked = [c for _, _, _, c in rows if c is not None]
+        research_checked_by_idx[idx] = len(checked)
+        research_flagged_by_idx[idx] = sum(1 for c in checked if _research_flagged(c))
+        research_eligible_by_idx[idx] = _research_eligible(
+            int(research_checked_by_idx[idx]), int(research_flagged_by_idx[idx])
+        )
 
         if invalid / total >= INVALID_RATE_THRESHOLD:
             gated_invalid += 1
@@ -449,6 +503,8 @@ def score_agent_predictions(
     cluster_id_by_idx, cluster_size_by_idx = _detect_clusters(uids, records_by_idx)
     if cluster_enforce is None:
         cluster_enforce = now >= CLUSTER_ENFORCE_FROM
+    if research_gate_enforce is None:
+        research_gate_enforce = RESEARCH_GATE_ENFORCED
 
     pre_pareto = scores.copy()
     scores, pool_by_idx, allowance_spent, skill_spent = _allocate_slice(
@@ -459,6 +515,7 @@ def score_agent_predictions(
         gate_effective_n=gate_effective_n_by_idx,
         cluster_ids=cluster_id_by_idx if cluster_enforce else None,
         cluster_penalty_pct=cluster_penalty_pct,
+        skill_barred=~research_eligible_by_idx if research_gate_enforce else None,
     )
     spent = float(scores.sum())
     burn = max(0.0, 1.0 - spent)
@@ -542,6 +599,21 @@ def score_agent_predictions(
         pool_by_idx=pool_by_idx,
         cluster_id_by_idx=cluster_id_by_idx,
         cluster_size_by_idx=cluster_size_by_idx,
+        research_checked_by_idx=research_checked_by_idx,
+        research_flagged_by_idx=research_flagged_by_idx,
+        research_eligible_by_idx=research_eligible_by_idx,
+        research_enforced=bool(research_gate_enforce),
+    )
+    # After the table and its key, so the list reads as the table's summary.
+    ineligible_uids = [uids[i] for i in range(n) if not research_eligible_by_idx[i]]
+    logger.info(
+        "forecasting scoring: research gate %s; %d miner(s) without research "
+        "(>%g of >=%d checked rows): %s",
+        "ENFORCED" if research_gate_enforce else "reported only",
+        len(ineligible_uids),
+        RESEARCH_GATE_MAX_FLAGGED_SHARE,
+        RESEARCH_GATE_MIN_CHECKED_ROWS,
+        sorted(ineligible_uids),
     )
     if return_pre_pareto:
         clusters = {
@@ -549,6 +621,8 @@ def score_agent_predictions(
             "cluster_size": cluster_size_by_idx,
             "enforced": bool(cluster_enforce),
             "penalty_pct": cluster_penalty_pct if cluster_enforce else 0.0,
+            "research_eligible": research_eligible_by_idx,
+            "research_enforced": bool(research_gate_enforce),
         }
         return scores, pre_pareto, pool_by_idx, composite_by_idx, clusters
     return scores
@@ -699,6 +773,7 @@ def _allocate_slice(
     gate_effective_n: Optional[np.ndarray] = None,
     cluster_ids: Optional[np.ndarray] = None,
     cluster_penalty_pct: float = 0.0,
+    skill_barred: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, list[str], float, float]:
     """Map pre-pool composites into forecasting-slice shares.
 
@@ -725,6 +800,10 @@ def _allocate_slice(
     oversubscription scale, the allowance share and the skill excess of
     every miner in a cluster (skill claim or not) are each multiplied by
     ``1 - cluster_penalty_pct / 100``. What is cut is left unspent.
+
+    ``skill_barred`` (bool, aligned to the inputs) is the research gate: a
+    barred miner's skill claim is dropped after the cluster split, so it still
+    counts in its cluster's divisor; it keeps its allowance share.
 
     Returns weights, pool labels, allowance spent, and skill spent.
     """
@@ -759,6 +838,12 @@ def _allocate_slice(
             shared = max(float(skill_claims[i]) for i in members) / len(members)
             for i in members:
                 skill_claims[i] = shared
+
+    if skill_barred is not None:
+        for i in eligible:
+            if bool(skill_barred[i]) and pools[i] == "skill":
+                skill_claims[i] = 0.0
+                pools[i] = "allow"
 
     allowance_of = np.zeros(n, dtype=float)
     if eligible:
@@ -1168,6 +1253,10 @@ def _log_score_table(
     pool_by_idx: list[str],
     cluster_id_by_idx: Optional[np.ndarray] = None,
     cluster_size_by_idx: Optional[np.ndarray] = None,
+    research_checked_by_idx: Optional[np.ndarray] = None,
+    research_flagged_by_idx: Optional[np.ndarray] = None,
+    research_eligible_by_idx: Optional[np.ndarray] = None,
+    research_enforced: bool = False,
 ) -> None:
     """Emit per-miner diagnostics table at INFO level every scoring tick."""
     rows: list[list[object]] = []
@@ -1186,6 +1275,7 @@ def _log_score_table(
     any_stale_age = False
     any_baseline_gate = False
     any_inactive_gate = False
+    any_no_research = False
     for rank, (idx, uid, score) in enumerate(ranked, start=1):
         total = int(total_in_window[idx])
         invalid = int(invalid_in_window[idx])
@@ -1245,6 +1335,15 @@ def _log_score_table(
             if cluster_size_by_idx is not None:
                 cluster_n = str(int(cluster_size_by_idx[idx]))
 
+        # Research gate: flagged / checked predictions in the same window.
+        no_research: object = "-"
+        if research_checked_by_idx is not None and int(research_checked_by_idx[idx]) > 0:
+            flagged = int(research_flagged_by_idx[idx]) if research_flagged_by_idx is not None else 0
+            no_research = f"{flagged}/{int(research_checked_by_idx[idx])}"
+            if research_eligible_by_idx is not None and not bool(research_eligible_by_idx[idx]):
+                no_research = f"{no_research}\u02b3"
+                any_no_research = True
+
         rows.append(
             [
                 rank,
@@ -1264,6 +1363,7 @@ def _log_score_table(
                 float(effective_n_by_idx[idx]),
                 age_display,
                 invalid_preds,
+                no_research,
             ]
         )
 
@@ -1288,10 +1388,11 @@ def _log_score_table(
         "eff_n",
         "age_h",
         "invalid",
+        "no_rsch",
     ]
     floatfmt = (
         ".0f", ".0f", ".3f", "", "", "", ".3f", ".3f", ".3f",
-        "", ".3f", ".3f", ".0f", ".3f", ".0f", "", "",
+        "", ".3f", ".3f", ".0f", ".3f", ".0f", "", "", "",
     )
     table = tabulate(
         rows,
@@ -1316,6 +1417,17 @@ def _log_score_table(
         legends.append(
             f"! w_brier is the recency-weighted (half-life={RECENCY_HALF_LIFE_DAYS:.0f}d) "
             f"mean Brier used by the baseline gate; >= {ACCURACY_BASELINE_BRIER} sets score to 0."
+        )
+
+    if any_no_research:
+        outcome = (
+            "No skill-pool claim; paid from the allowance pool only."
+            if research_enforced
+            else "Reported only: payouts are unchanged until the research gate is enforced."
+        )
+        legends.append(
+            f"\u02b3 more than {RESEARCH_GATE_MAX_FLAGGED_SHARE:.0%} of at least "
+            f"{RESEARCH_GATE_MIN_CHECKED_ROWS} checked predictions flagged (research gate). {outcome}"
         )
 
     if legends:
