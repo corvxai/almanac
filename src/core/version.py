@@ -2,7 +2,7 @@
 
 Diagnostic only: it lets the gateway attribute trace-check results to the
 build that produced them. Format: ``arcratio-<package version>+wvk<weights
-version key>``, e.g. ``arcratio-0.1.0+wvk10``. The gateway accepts at most 64
+version key>``, e.g. ``arcratio-0.1.0+wvk11``. The gateway accepts at most 64
 characters of ``[A-Za-z0-9._+-]``.
 """
 
