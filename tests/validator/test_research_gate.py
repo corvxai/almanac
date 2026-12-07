@@ -49,7 +49,8 @@ def _score(rows, uids, **kwargs):
 
 
 def test_thresholds_match_the_gateway() -> None:
-    assert RESEARCH_GATE_ENFORCED is True
+    # Reported only at launch; payouts ignore eligibility until switched on.
+    assert RESEARCH_GATE_ENFORCED is False
     assert RESEARCH_GATE_MIN_CHECKED_ROWS == 30
     assert RESEARCH_GATE_MAX_FLAGGED_SHARE == 0.5
     assert _research_eligible(29, 29) is True

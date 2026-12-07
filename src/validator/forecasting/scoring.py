@@ -207,9 +207,11 @@ CLUSTER_PENALTY_PCT = 0.0
 # allowance share. Applied after the one-claim-per-cluster split, so a barred
 # member still counts in its cluster's divisor. Mirrors the gateway's
 # scoring.ts (RESEARCH_GATE_*); change both and regenerate the parity fixture.
+# Off for the first release: eligibility is computed, logged and shown in the
+# score table, but payouts ignore it until this is switched on.
 RESEARCH_GATE_MIN_CHECKED_ROWS = 30
 RESEARCH_GATE_MAX_FLAGGED_SHARE = 0.5
-RESEARCH_GATE_ENFORCED = True
+RESEARCH_GATE_ENFORCED = False
 
 # Edge is centered at 0 (matching the market). The raw Brier-difference / PnL
 # blend is only a few hundredths in practice; mapping it through (x+1)/2 used
