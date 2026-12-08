@@ -687,8 +687,9 @@ def test_max_size_submit_payload_stays_under_gateway_ceiling() -> None:
 
 
 def test_trace_checks_are_reported_without_changing_validity() -> None:
-    # Logging only: the stub digest has no on-topic call and unsupported
-    # reasoning, yet the prediction stays valid and the reasons stay empty.
+    # The stub digest has no on-topic call and unsupported reasoning, yet the
+    # prediction stays valid and the reasons stay empty: the checks never
+    # change validity (researchCallMissing only feeds the skill-pool gate).
     assignment = _assignment(
         outcomes=[
             {"outcomeId": "oid_yes", "name": "Yes"},
@@ -700,14 +701,18 @@ def test_trace_checks_are_reported_without_changing_validity() -> None:
     exec_meta = payload["prediction"]["executionMetadata"]
     assert exec_meta["predictionIsInvalid"] is False
     assert exec_meta["predictionValidation"]["reasons"] == []
-    assert exec_meta["predictionValidation"]["traceChecks"] == {
-        "checksVersion": 1,
-        "researchCallMissing": True,
-        "questionCoverage": 0.0,
-        "reasoningUnsupported": True,
-        "reasoningOverlap": 0,
-        "reasoningOverlapOtherCalls": 0,
-        "sourcedCallCount": 0,
-        "marketLookup": False,
-        "marketLookupDomains": [],
-    }
+    checks = exec_meta["predictionValidation"]["traceChecks"]
+    assert checks["checksVersion"] == 2
+    assert checks["researchCallMissing"] is True
+    assert checks["questionCoverage"] == 0.0
+    assert checks["researchCoverage"] == 0.0
+    assert checks["reasoningUnsupported"] is True
+    assert checks["reasoningOverlap"] == 0
+    # Two stub calls (polymarket, anthropic), neither with captured text.
+    assert checks["callCount"] == 2
+    assert checks["emptyResponseCount"] == 2
+    assert checks["searchCapableCallCount"] == 0
+    assert checks["searchedCallCount"] == 0
+    assert checks["writerCallIndex"] is None
+    assert "marketLookup" not in checks
+    assert exec_meta["predictionValidation"]["validatorVersion"].startswith("arcratio-")

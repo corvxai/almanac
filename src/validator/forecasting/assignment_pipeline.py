@@ -24,7 +24,12 @@ from src.validator.forecasting.orchestrator_api import (
 )
 from src.validator.forecasting.orchestrator_event_mapper import assignment_to_event
 from src.validator.forecasting.polymarket_baseline import fetch_polymarket_baseline
-from src.validator.forecasting.trace_validity import compute_trace_checks
+from src.core.version import validator_version
+from src.validator.forecasting.trace_validity import (
+    CHECKS_VERSION,
+    TraceCheckBudgetExceeded,
+    compute_trace_checks,
+)
 
 MAX_ASSIGNMENT_AGENT_CODE_BYTES = 2 * 1024 * 1024  # 2MB
 INVALID_PREDICTION_SENTINEL = 0.0
@@ -332,22 +337,31 @@ def build_prediction_submit_payload(
         "reasons": invalid_reasons,
         "rawObserved": raw_observed,
     }
-    # Logging only: reported beside the validity verdict, not part of it. The
-    # gateway treats the key as optional, so a failure here must never cost
-    # the miner the prediction.
+    # Reported beside the validity verdict, not part of it; researchCallMissing
+    # feeds the skill-pool research gate. A failure here must never cost the
+    # miner the prediction, so it is submitted as the error form, which the
+    # gate counts as no research (an agent cannot escape the gate by making
+    # the checks run out of time).
     try:
         prediction_validation["traceChecks"] = compute_trace_checks(
             question=assignment.event.question,
-            source_market_id=assignment.event.sourceMarketId or assignment.event.marketId,
             provider_calls=digest.provider_calls,
             reasoning=digest.prediction_output.reasoning_summary,
-            supplied_text=f"{assignment.event.question}\n{assignment.event.description or ''}",
+            description=assignment.event.description or "",
         )
-    except Exception:
-        logger.exception(
-            "Assignment id=%s trace checks failed; submitting without them",
+    except TraceCheckBudgetExceeded:
+        logger.warning(
+            "Assignment id=%s trace checks ran out of time; submitting the error form",
             assignment.agentPredictionId,
         )
+        prediction_validation["traceChecks"] = {"checksVersion": CHECKS_VERSION, "error": "budget"}
+    except Exception:
+        logger.exception(
+            "Assignment id=%s trace checks failed; submitting the error form",
+            assignment.agentPredictionId,
+        )
+        prediction_validation["traceChecks"] = {"checksVersion": CHECKS_VERSION, "error": "exception"}
+    prediction_validation["validatorVersion"] = validator_version()
 
     return {
         "agentPredictionId": assignment.agentPredictionId,

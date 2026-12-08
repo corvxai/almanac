@@ -198,6 +198,9 @@ class ProviderCall(BaseModel):
     response_text: str = Field(default="", exclude=True, repr=False)
     # Distinct source links the response returned in structured fields.
     source_url_count: int = Field(default=0, exclude=True, repr=False)
+    # Web searches the provider reported running for this call. Native engines
+    # can search and cite nothing, so this is the other half of "searched".
+    web_search_requests: int = Field(default=0, exclude=True, repr=False)
 
 
 class ReasoningStep(BaseModel):

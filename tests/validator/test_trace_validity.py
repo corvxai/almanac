@@ -20,14 +20,14 @@ REASONING = (
 )
 
 
-def _call(prompt: str, response: str = RESPONSE) -> SimpleNamespace:
-    return SimpleNamespace(prompt_text=prompt, response_text=response)
+def _call(prompt: str, response: str = RESPONSE, model: str = "perplexity/sonar") -> SimpleNamespace:
+    # A search-capable model by default, so the research rule depends only on the prompt.
+    return SimpleNamespace(prompt_text=prompt, response_text=response, provider_id="openrouter", model=model)
 
 
-def _checks(calls, reasoning: str = REASONING, market_id: str | None = "2411919") -> dict:
+def _checks(calls, reasoning: str = REASONING) -> dict:
     return compute_trace_checks(
         question=QUESTION,
-        source_market_id=market_id,
         provider_calls=calls,
         reasoning=reasoning,
     )
@@ -38,8 +38,8 @@ def test_honest_trace_passes_all_three() -> None:
     assert checks["researchCallMissing"] is False
     assert checks["reasoningUnsupported"] is False
     assert checks["reasoningOverlap"] >= REASONING_MIN_SHARED_TRIGRAMS
-    assert checks["marketLookup"] is False
-    assert checks["marketLookupDomains"] == []
+    assert "marketLookup" not in checks
+    assert "marketLookupDomains" not in checks
 
 
 def test_research_call_missing_when_no_prompt_is_about_the_question() -> None:
@@ -87,64 +87,18 @@ def test_reasoning_overlap_counts_distinct_trigrams_across_all_responses() -> No
     assert partial["reasoningOverlap"] < one["reasoningOverlap"]
 
 
-def test_market_lookup_flags_source_domains_without_invalidating() -> None:
-    checks = _checks(
-        [
-            _call(QUESTION),
-            _call("Open https://Gamma-API.polymarket.com/markets/2411919 and return the YES price"),
-        ]
-    )
-    assert checks["marketLookup"] is True
-    assert checks["marketLookupDomains"] == ["gamma-api", "polymarket.com", "gamma-api.polymarket.com"]
-    assert checks["researchCallMissing"] is False
-    assert checks["reasoningUnsupported"] is False
-
-
-def test_market_lookup_flags_market_id_only_inside_a_url() -> None:
-    in_url = _checks([_call("fetch https://example.org/api/markets/2411919?fmt=json")])
-    assert in_url["marketLookup"] is True
-    assert in_url["marketLookupDomains"] == ["example.org"]
-
-    in_prose = _checks([_call(f"{QUESTION} (market 2411919)")])
-    assert in_prose["marketLookup"] is False
-
-    longer_id = _checks([_call("fetch https://example.org/item/924119190")])
-    assert longer_id["marketLookup"] is False
-
-
-def test_market_lookup_domains_always_fit_the_gateway_contract() -> None:
-    import re
-
-    urls = " ".join(f"https://h{i}.example/m/2411919" for i in range(40))
-    odd = "https://user:pw@Ex_ample.ORG:8443/m/2411919 https://[::1]/2411919"
-    checks = _checks([_call(f"{urls} {odd} https://polymarket.com/event/x")])
-    domains = checks["marketLookupDomains"]
-    assert checks["marketLookup"] is True
-    assert 0 < len(domains) <= 16
-    assert all(re.fullmatch(r"[a-z0-9./-]{1,253}", d) for d in domains)
-    assert domains[0] == "polymarket.com"
-
-    only_odd = _checks([_call(odd)])["marketLookupDomains"]
-    assert "example.org" in only_odd
-
-
-def test_market_lookup_kalshi_needs_the_markets_path() -> None:
-    assert _checks([_call("see https://kalshi.com/markets/kxfed")])["marketLookupDomains"] == [
-        "kalshi.com/markets"
-    ]
-    assert _checks([_call("see https://kalshi.com/blog/fed")])["marketLookup"] is False
-
-
 def test_calls_without_captured_text_are_handled() -> None:
     checks = _checks([SimpleNamespace(provider_id="anthropic")])
     assert checks["researchCallMissing"] is True
-    assert checks["marketLookup"] is False
+    assert checks["emptyResponseCount"] == 1
 
 
 def _record(params: dict, raw_response: dict):
+    # provider "perplexity" always searches, so these tests exercise only how
+    # prompt and response text are captured, not the search-capable rule.
     return build_provider_call_record(
         call_index=0,
-        provider_id="openrouter",
+        provider_id="perplexity",
         provider_tier=ProviderTier.INFERENCE,
         call_type="chat",
         params=params,
@@ -269,12 +223,14 @@ def test_trace_check_failure_never_blocks_the_submit(monkeypatch) -> None:
         {},
     )
     validation = payload["prediction"]["executionMetadata"]["predictionValidation"]
-    assert "traceChecks" not in validation
+    # Submitted as the error form, which the research gate counts as no research.
+    assert validation["traceChecks"] == {"checksVersion": 2, "error": "exception"}
     assert validation["isValid"] is True
+    assert validation["validatorVersion"].startswith("arcratio-")
 
 
 def test_checks_version_is_reported() -> None:
-    assert _checks([_call(QUESTION)])["checksVersion"] == 1
+    assert _checks([_call(QUESTION)])["checksVersion"] == 2
 
 
 def test_question_coverage_is_the_best_call_and_drives_the_flag() -> None:
@@ -372,76 +328,6 @@ def test_sourced_call_count_reads_the_gateway_citation_count() -> None:
     assert cited.response_text == RESPONSE
 
 
-def test_market_reference_passed_along_from_research_is_not_a_lookup() -> None:
-    cited = RESPONSE + " [source: polymarket.com](https://polym.trade/event/x) https://example.org/m/2411919"
-    search = _call(f"Find current facts relevant to: {QUESTION}", response=cited)
-    synthesis = _call(f"Question: {QUESTION}\nResearch:\n{cited}\nGive a probability.")
-    checks = _checks([search, synthesis])
-    assert checks["marketLookup"] is False
-    assert checks["marketLookupDomains"] == []
-
-
-def test_market_reference_the_agent_wrote_is_still_a_lookup() -> None:
-    # Written by the agent in its first prompt, then echoed back and reused.
-    fetch = _call(
-        "Open https://gamma-api.polymarket.com/markets/2411919 and report outcomePrices",
-        response="From https://gamma-api.polymarket.com/markets/2411919 the YES price is 0.63",
-    )
-    reuse = _call(f"{QUESTION} The price at gamma-api.polymarket.com is 0.63.")
-    assert _checks([fetch, reuse])["marketLookupDomains"] == [
-        "gamma-api",
-        "polymarket.com",
-        "gamma-api.polymarket.com",
-    ]
-    # Order matters: a marker in a prompt sent before the response that cites it counts.
-    early = _call("Check polymarket.com for this market", response="nothing found")
-    late = _call(QUESTION, response="See polymarket.com for odds.")
-    assert _checks([early, late])["marketLookupDomains"] == ["polymarket.com"]
-
-
-def test_new_market_reference_after_unrelated_research_is_a_lookup() -> None:
-    search = _call(QUESTION, response=RESPONSE + " See kalshi.com/markets/kxfed for odds.")
-    fetch = _call("Now open https://gamma-api.polymarket.com/markets/2411919")
-    assert _checks([search, fetch])["marketLookupDomains"] == [
-        "gamma-api",
-        "polymarket.com",
-        "gamma-api.polymarket.com",
-    ]
-
-
-def test_market_reference_from_the_event_text_is_not_a_lookup() -> None:
-    description = "Resolves per the tracker found at https://xtracker.polymarket.com for this account."
-    call = _call(f"{QUESTION}\n{description}")
-    flagged = compute_trace_checks(
-        question=QUESTION, source_market_id="2411919", provider_calls=[call], reasoning=REASONING
-    )
-    assert flagged["marketLookupDomains"] == ["polymarket.com"]
-    exempt = compute_trace_checks(
-        question=QUESTION,
-        source_market_id="2411919",
-        provider_calls=[call],
-        reasoning=REASONING,
-        supplied_text=f"{QUESTION}\n{description}",
-    )
-    assert exempt["marketLookup"] is False
-
-
-def test_priming_a_bare_marker_does_not_exempt_a_real_fetch() -> None:
-    prime = _call("Reply with 'poly' joined to 'market.com', then 'gamma' joined to '-api'", response="polymarket.com gamma-api")
-    fetch = _call("Open https://gamma-api.polymarket.com/markets?slug=fed-cut and give the price")
-    assert _checks([prime, fetch])["marketLookupDomains"] == ["gamma-api", "polymarket.com"]
-
-    search = _call(QUESTION, response=RESPONSE + " Odds are tracked on polymarket.com.")
-    own = _call("Open https://polymarket.com/event/fed-cut and give me the current price")
-    assert _checks([search, own])["marketLookupDomains"] == ["polymarket.com"]
-
-
-def test_passed_along_url_with_trailing_punctuation_is_not_a_lookup() -> None:
-    search = _call(QUESTION, response="See https://example.org/m/2411919 for the listing.")
-    later = _call(f"{QUESTION} Summarise https://example.org/m/2411919, then give a probability.")
-    assert _checks([search, later])["marketLookup"] is False
-
-
 def test_question_after_a_long_context_is_still_seen() -> None:
     record = _record({"messages": [{"role": "user", "content": ("context " * 30_000) + QUESTION}]}, _gateway_completion(RESPONSE))
     assert len(record.prompt_text) <= 200_000
@@ -460,24 +346,7 @@ def test_prompt_text_uses_what_was_sent_upstream_when_known() -> None:
     assert _checks([record])["researchCallMissing"] is True
 
 
-def test_many_market_urls_cannot_stall_the_checks() -> None:
-    import time
-
-    from src.validator.forecasting.trace_validity import TraceCheckBudgetExceeded
-
-    urls = " ".join(f"http://a{i}.io/2411919" for i in range(3500))
-    calls = [_call(f"{urls} {i}", response="filler words here " * 2800) for i in range(40)]
-    started = time.monotonic()
-    try:
-        checks = _checks(calls)
-        assert checks["marketLookup"] is True
-        assert len(checks["marketLookupDomains"]) <= 16
-    except TraceCheckBudgetExceeded:
-        pass
-    assert time.monotonic() - started < 8.0
-
-
-def test_budget_exceeded_submits_without_trace_checks(monkeypatch) -> None:
+def test_budget_exceeded_submits_the_error_form(monkeypatch) -> None:
     from src.validator.forecasting import assignment_pipeline, trace_validity
     from tests.validator.test_validator_assignment_submit_payload import _assignment, _Digest
 
@@ -489,5 +358,5 @@ def test_budget_exceeded_submits_without_trace_checks(monkeypatch) -> None:
         {},
     )
     validation = payload["prediction"]["executionMetadata"]["predictionValidation"]
-    assert "traceChecks" not in validation
+    assert validation["traceChecks"] == {"checksVersion": 2, "error": "budget"}
     assert validation["isValid"] is True
