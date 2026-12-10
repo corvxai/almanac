@@ -26,4 +26,3 @@ py-builder-relayer-client>=0.0.2
 # Relayer imports this, but neither 0.0.2 nor 0.0.3 declares it.
 # It used to arrive as a dependency of py-clob-client-v2.
 poly_eip712_structs>=0.0.1
-psycopg2-binary>=2.9,<3

@@ -47,7 +47,7 @@ def test_metadata_manager_imports() -> None:
     assert MetadataManager.__init__.__qualname__.startswith("MetadataManager")
 
 
-def test_postgres_storage_imports() -> None:
+def test_score_api_imports() -> None:
     pytest.importorskip("bittensor")
 
-    from src.validator.market.storage import postgres_validator_storage  # noqa: F401
+    from src.validator.market.storage import score_api  # noqa: F401

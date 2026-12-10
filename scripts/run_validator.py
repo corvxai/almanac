@@ -250,7 +250,7 @@ def main() -> None:
         "--db_score_logging",
         dest="db_score_logging",
         action="store_true",
-        help="Enable Almanac Market postgres score logging for this run.",
+        help="Submit Almanac Market epoch scores to the Almanac API for this run.",
     )
     parser.add_argument(
         "--write_trading_history",
