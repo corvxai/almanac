@@ -38,6 +38,8 @@ _DEFAULT_TRADING_HISTORY_ENDPOINT_PROD = "https://api.almanac.market/api/v1/trad
 #_DEFAULT_TRADING_HISTORY_ENDPOINT_TEST = "https://test-api.almanac.market/api/v1/trading/trading-history"
 #_DEFAULT_TRADING_HISTORY_ENDPOINT_TEST = "http://localhost:3001/api/v1/trading/trading-history"
 _DEFAULT_TRADING_HISTORY_ENDPOINT_TEST = "http://host.docker.internal:3001/api/v1/trading/trading-history"
+_DEFAULT_EPOCH_SCORES_ENDPOINT_PROD = "https://api.almanac.market/api/v1/trading/epoch-scores"
+_DEFAULT_EPOCH_SCORES_ENDPOINT_TEST = "http://host.docker.internal:3001/api/v1/trading/epoch-scores"
 _DEFAULT_TRADING_HISTORY_BATCH_LIMIT = 1000
 _DEFAULT_REQUEST_TIMEOUT_SECONDS = 30
 _COINBASE_TAO_PRICE_URL = "https://api.coinbase.com/v2/prices/TAO-USD/spot"
@@ -50,6 +52,13 @@ def default_trading_history_endpoint(network: str) -> str:
     if (network or "").lower() == "test":
         return _DEFAULT_TRADING_HISTORY_ENDPOINT_TEST
     return _DEFAULT_TRADING_HISTORY_ENDPOINT_PROD
+
+
+def default_epoch_scores_endpoint(network: str) -> str:
+    """Return the Almanac epoch-scores submission endpoint for a network."""
+    if (network or "").lower() == "test":
+        return _DEFAULT_EPOCH_SCORES_ENDPOINT_TEST
+    return _DEFAULT_EPOCH_SCORES_ENDPOINT_PROD
 
 
 def _retry_with_backoff(func, *args, **kwargs):
@@ -450,9 +459,9 @@ def score_market(
 
     if db_score_logging:
         try:
-            from .storage.postgres_validator_storage import log_scores_to_database
+            from .storage.score_api import log_scores_to_api
 
-            log_scores_to_database(
+            log_scores_to_api(
                 miner_history,
                 general_pool_history,
                 miners_scores,
@@ -461,9 +470,10 @@ def score_market(
                 general_pool_budget,
                 all_hotkeys,
                 weights,
+                keypair=keypair,
+                endpoint=default_epoch_scores_endpoint(network),
             )
-            logger.info("Logged Almanac scores to database.")
         except Exception as exc:  # noqa: BLE001
-            logger.error("Failed to log Almanac scores to database: %s", exc)
+            logger.error("Failed to submit Almanac scores to the API: %s", exc)
 
     return np.asarray(weights, dtype=float)
