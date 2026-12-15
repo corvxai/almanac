@@ -49,8 +49,8 @@ def _score(rows, uids, **kwargs):
 
 
 def test_thresholds_match_the_gateway() -> None:
-    # Reported only at launch; payouts ignore eligibility until switched on.
-    assert RESEARCH_GATE_ENFORCED is False
+    # Enforced: ineligible miners lose their skill claim (allowance kept).
+    assert RESEARCH_GATE_ENFORCED is True
     assert RESEARCH_GATE_MIN_CHECKED_ROWS == 30
     assert RESEARCH_GATE_MAX_FLAGGED_SHARE == 0.5
     assert _research_eligible(29, 29) is True
