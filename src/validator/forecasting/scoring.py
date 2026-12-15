@@ -211,7 +211,7 @@ CLUSTER_PENALTY_PCT = 0.0
 # score table, but payouts ignore it until this is switched on.
 RESEARCH_GATE_MIN_CHECKED_ROWS = 30
 RESEARCH_GATE_MAX_FLAGGED_SHARE = 0.5
-RESEARCH_GATE_ENFORCED = False
+RESEARCH_GATE_ENFORCED = True
 
 # Edge is centered at 0 (matching the market). The raw Brier-difference / PnL
 # blend is only a few hundredths in practice; mapping it through (x+1)/2 used
