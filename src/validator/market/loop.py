@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,7 @@ import requests
 from requests.auth import HTTPBasicAuth
 
 from .constants import (
-    ROLLING_HISTORY_IN_DAYS,
+    HISTORY_DAYS,
     SKIP_METAGRAPH_MINER_ALIGNMENT,
     TOTAL_MINER_ALPHA_PER_DAY,
 )
@@ -115,7 +116,13 @@ def compute_epoch_budget(metagraph, tao_price_usd: float) -> float:
     """
     if metagraph.moving_price is None:
         raise ValueError("Metagraph does not include a moving alpha price")
-    alpha_price_usd = metagraph.moving_price * tao_price_usd
+    alpha_price_usd = float(metagraph.moving_price) * float(tao_price_usd)
+    # A zero, negative or non-finite price would turn into a zero or garbage
+    # weight vector; fail the run so the saved weights are reused instead.
+    if not math.isfinite(alpha_price_usd) or alpha_price_usd <= 0:
+        raise ValueError(
+            f"Unusable alpha price: moving_price={metagraph.moving_price!r}, tao_price_usd={tao_price_usd!r}"
+        )
     return alpha_price_usd * TOTAL_MINER_ALPHA_PER_DAY
 
 
@@ -125,7 +132,7 @@ def fetch_trading_history(
     keypair,
     metagraph,
     endpoint: Optional[str] = None,
-    days: int = ROLLING_HISTORY_IN_DAYS,
+    days: int = HISTORY_DAYS,
     batch_limit: int = _DEFAULT_TRADING_HISTORY_BATCH_LIMIT,
     use_synthetic_data: bool = False,
     synthetic_data_path: Optional[Path] = None,
@@ -247,10 +254,10 @@ def fetch_trading_history(
                 break
 
             if not trading_history_batch and cursor is not None and next_cursor == cursor:
-                logger.error(
-                    "Pagination stuck: empty data and next_cursor unchanged; stopping to avoid an infinite loop."
+                # A partial history must not be scored as if it were complete.
+                raise RuntimeError(
+                    "Trading history pagination stuck: empty data and next_cursor unchanged"
                 )
-                break
 
             cursor = next_cursor
             batch_num += 1
@@ -335,7 +342,7 @@ def score_market(
     """Compute the Almanac scores for the current epoch.
 
     Orchestrates the scoring end-to-end: fetch the trade window, fetch
-    TAO/alpha price, run the ``score_miners`` + ``calculate_weights``,
+    TAO/alpha price, run ``score_trading`` + ``calculate_weights``,
     apply profile-validation penalties, and return the final scores.
 
     Returns ``None`` if the upstream data fetch fails. Callers should treat
@@ -388,12 +395,7 @@ def score_market(
 
     # Imported here so that callers who never enable the Almanac Market mechanism
     # don't pay the scoring import cost (numpy / tabulate tables).
-    from .scoring import (
-        calculate_weights,
-        print_mechanism_diagnostics,
-        print_pool_stats,
-        score_miners,
-    )
+    from .scoring import calculate_weights, print_report, score_trading
 
     try:
         all_uids = [neuron.uid for neuron in metagraph]
@@ -409,33 +411,21 @@ def score_market(
             "SKIP_METAGRAPH_MINER_ALIGNMENT=True: accepting trades whose "
             "miner_id/hotkey do not match this network's metagraph"
         )
-    (
-        miner_history,
-        general_pool_history,
-        miners_scores,
-        general_pool_scores,
-        miner_budget,
-        general_pool_budget,
-    ) = score_miners(
+    if share <= 0.0:
+        # No slice is allotted to this mechanism: there is nothing to score.
+        logger.warning("Almanac Market budget share is zero; returning an all-zero score vector.")
+        return np.zeros(len(all_uids), dtype=float)
+
+    result = score_trading(
         all_uids,
         all_hotkeys,
         trading_history,
         effective_epoch_budget,
-        verbose=print_stats,
         as_of=as_of,
     )
 
     if print_stats:
-        print("\n########################## CURRENT EPOCH POOL STATS ############################")
-        print_pool_stats(
-            miner_history,
-            general_pool_history,
-            include_current_epoch=True,
-            miner_scores=miners_scores,
-            general_pool_scores=general_pool_scores,
-        )
-        print("##################################################################################\n")
-        print_mechanism_diagnostics(miner_history, miners_scores, miner_budget)
+        print_report(result)
 
     miners_to_penalize: List[int] = []
     if SKIP_METAGRAPH_MINER_ALIGNMENT:
@@ -443,18 +433,15 @@ def score_market(
             "SKIP_METAGRAPH_MINER_ALIGNMENT=True: skipping miner profile validation"
         )
     elif not use_synthetic_data:
-        miners_to_penalize = validate_miner_profiles(miner_history, metadata_manager)
+        miners_to_penalize = validate_miner_profiles(
+            {"miner_profiles": result.history.miner_profiles}, metadata_manager
+        )
 
     weights = calculate_weights(
-        miners_scores,
-        general_pool_scores,
-        effective_epoch_budget,
-        miner_budget,
-        general_pool_budget,
-        miners_to_penalize,
+        result,
         all_uids,
+        miners_to_penalize,
         verbose=print_stats,
-        budget_share=share,
     )
 
     if db_score_logging:
@@ -462,12 +449,7 @@ def score_market(
             from .storage.score_api import log_scores_to_api
 
             log_scores_to_api(
-                miner_history,
-                general_pool_history,
-                miners_scores,
-                general_pool_scores,
-                miner_budget,
-                general_pool_budget,
+                result,
                 all_hotkeys,
                 weights,
                 keypair=keypair,
