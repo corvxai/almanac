@@ -48,7 +48,6 @@ from .constants import (
     HYGIENE_MIN_FEE_RATIO,
     HYGIENE_VOLUME_BUFFER_USD,
     INACTIVITY_EPOCHS,
-    PROFILE_WINDOW_DAYS,
     SKILL_DECAY,
     SKILL_MEMORY_DAYS,
     SKILL_RAMP_BOTTOM,
@@ -241,8 +240,7 @@ def build_daily_history(
 
     A position counts when its ``miner_id`` and ``miner_hotkey`` match the
     metagraph, the API marks it reward-eligible, it passes both hygiene flags
-    and it has a positive fee and volume. Profile ids for the profile check are
-    collected over PROFILE_WINDOW_DAYS only. A position flagged by hygiene earns
+    and it has a positive fee and volume. A position flagged by hygiene earns
     nothing, but a loss on it still counts against PnL so the loss cannot be
     removed from the skill signal by making the position ineligible.
 
@@ -256,7 +254,6 @@ def build_daily_history(
     start = (boundary - timedelta(days=SKILL_MEMORY_DAYS)).date()
     dates = [start + timedelta(days=i) for i in range(SKILL_MEMORY_DAYS)]
     uid_set = set(all_uids)
-    profile_start = max(0, SKILL_MEMORY_DAYS - PROFILE_WINDOW_DAYS)
 
     cells: Dict[int, Dict[int, List[float]]] = {}
     miner_profiles: Dict[int, str] = {}
@@ -305,7 +302,7 @@ def build_daily_history(
             continue
 
         eligible = trade.get("is_reward_eligible") is True
-        if eligible and idx >= profile_start:
+        if eligible:
             pid = str(trade.get("profile_id", "")).lower()
             if miner_id not in miner_profiles:
                 miner_profiles[miner_id] = pid

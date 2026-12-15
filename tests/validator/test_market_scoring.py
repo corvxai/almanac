@@ -185,7 +185,7 @@ def test_edge_is_decayed_pnl_over_decayed_volume():
     assert result.edge_outer[0] == pytest.approx(expected)
 
 
-def test_edge_memory_is_sixty_days():
+def test_edge_memory_is_thirty_days():
     inside = score([trade(1, 1, 10.0, 0.0), trade(1, SKILL_MEMORY_DAYS, 10.0, 0.10)])
     w = SKILL_DECAY ** (SKILL_MEMORY_DAYS - 1)
     assert inside.edge_outer[0] == pytest.approx(w * 0.10 * 1000 / (1000 + w * 1000))
@@ -569,14 +569,14 @@ def test_position_ids_are_compared_as_text():
     assert result.history.fees[-1, 0] == pytest.approx(10.0)
 
 
-def test_profile_ids_come_from_the_profile_window_only():
+def test_profile_ids_come_from_the_scored_days_only():
     result = score([
         trade(1, 1, 10.0, 0.03),
         trade(1, 30, 10.0, 0.03, profile_id="0xInside"),
         trade(1, 31, 10.0, 0.03, profile_id="0xOutside"),
     ])
     assert result.history.miner_profiles == {1: "0xp1,0xinside"}
-    assert result.history.trade_counts[:, 0].sum() == 3  # the older trade still counts for skill
+    assert result.history.trade_counts[:, 0].sum() == 2  # the 31-day-old trade is out of the window
 
 
 def test_a_counted_trade_on_the_last_day_means_no_dust_however_small():
@@ -646,3 +646,16 @@ def test_score_market_end_to_end_with_real_scoring(monkeypatch):
     assert posted["url"].endswith("/api/v1/trading/epoch-scores")
     assert {row["miner_uid"] for row in posted["json"]["traders"]} == {1, 2, 3}
     assert posted["json"]["epoch"]["mp_fees"] == 300.0
+
+
+# --- replay tool -----------------------------------------------------------
+
+def test_replay_uses_the_latest_hotkey_of_a_uid_that_changed_hands():
+    from src.validator.market.tests.sim_scoring import extract_miner_info
+
+    new = {"miner_id": 3, "miner_hotkey": "new", "completed_at": "2026-12-14T10:00:00.000Z"}
+    old = {"miner_id": 3, "miner_hotkey": "old", "completed_at": "2026-12-01T10:00:00.000Z"}
+    for history in ([old, new], [new, old]):
+        uids, hotkeys = extract_miner_info(history)
+        assert 3 in uids
+        assert hotkeys[3] == "new"

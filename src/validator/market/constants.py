@@ -21,7 +21,7 @@ CORE_SHARE_M = 1.0
 # --- skill -----------------------------------------------------------------
 # Edge is decayed PnL / decayed volume over SKILL_MEMORY_DAYS, each day back
 # weighted SKILL_DECAY x the day after it (half-life about two weeks).
-SKILL_MEMORY_DAYS = 60
+SKILL_MEMORY_DAYS = 30
 SKILL_DECAY = 0.95
 # Edge below this claims nothing.
 SKILL_RAMP_BOTTOM = 0.0025
@@ -35,12 +35,6 @@ SKILL_RAMP_TOP = 0.01
 # window is a rolling multiple of 24 hours, and the oldest scored UTC day must
 # be complete.
 HISTORY_DAYS = SKILL_MEMORY_DAYS + 1
-
-# --- profile check ---------------------------------------------------------
-# Profile ids are collected from this many of the most recent days for the
-# on-chain profile check. Kept at the previous history length so the check sees
-# the same trades as before.
-PROFILE_WINDOW_DAYS = 30
 
 # --- hygiene ---------------------------------------------------------------
 # A position whose volume exceeds its expected volume by more than this was
@@ -92,8 +86,6 @@ if not 0.0 <= DUST_RESERVE_SHARE < 1.0:
     raise ValueError(f"DUST_RESERVE_SHARE must be in [0, 1), got {DUST_RESERVE_SHARE}")
 if not 0.0 < DUST_MIN_RATIO <= 1.0:
     raise ValueError(f"DUST_MIN_RATIO must be in (0, 1], got {DUST_MIN_RATIO}")
-if not 1 <= PROFILE_WINDOW_DAYS <= SKILL_MEMORY_DAYS:
-    raise ValueError(f"PROFILE_WINDOW_DAYS must be in [1, SKILL_MEMORY_DAYS], got {PROFILE_WINDOW_DAYS}")
 if INACTIVITY_EPOCHS < 1:
     raise ValueError(f"INACTIVITY_EPOCHS must be >= 1, got {INACTIVITY_EPOCHS}")
 if not 0.0 <= BURN_MIN_WEIGHT <= 1.0:

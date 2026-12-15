@@ -43,8 +43,14 @@ _TRADING_HISTORY_PATH = _REPO_ROOT / "data" / "trading_history.json"
 
 
 def extract_miner_info(trading_history):
-    """Return (all_uids, all_hotkeys) where all_hotkeys[uid] is that UID's hotkey."""
+    """Return (all_uids, all_hotkeys) where all_hotkeys[uid] is that UID's hotkey.
+
+    A UID that changed hands appears with several hotkeys. The one on its most
+    recently completed trade is used, which is the closest to the metagraph.
+    """
     miner_map = {}
+    latest = {}
+    changed = set()
     for trade in trading_history:
         if not isinstance(trade, dict) or trade.get("is_general_pool", False):
             continue
@@ -52,10 +58,14 @@ def extract_miner_info(trading_history):
         hotkey = trade.get("miner_hotkey")
         if miner_id is None or hotkey is None:
             continue
-        if miner_id not in miner_map:
+        completed_at = str(trade.get("completed_at") or "")
+        if miner_map.get(miner_id, hotkey) != hotkey:
+            changed.add(miner_id)
+        if miner_id not in miner_map or completed_at >= latest[miner_id]:
             miner_map[miner_id] = hotkey
-        elif miner_map[miner_id] != hotkey:
-            print(f"WARNING: inconsistent hotkey for miner_id {miner_id}")
+            latest[miner_id] = completed_at
+    if changed:
+        print(f"UIDs seen with more than one hotkey (using the latest): {sorted(changed)}")
 
     uids = sorted(set(miner_map) | {BURN_UID})
     all_hotkeys = [""] * (max(uids) + 1)
