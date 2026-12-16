@@ -342,8 +342,8 @@ def score_market(
     """Compute the Almanac scores for the current epoch.
 
     Orchestrates the scoring end-to-end: fetch the trade window, fetch
-    TAO/alpha price, run ``score_trading`` + ``calculate_weights``,
-    apply profile-validation penalties, and return the final scores.
+    TAO/alpha price, run ``score_trading`` (which leaves out miners that fail
+    profile validation) + ``calculate_weights``, and return the final scores.
 
     Returns ``None`` if the upstream data fetch fails. Callers should treat
     that as "skip the Almanac Market mechanism for this epoch". Any non-fatal error inside
@@ -416,33 +416,31 @@ def score_market(
         logger.warning("Almanac Market budget share is zero; returning an all-zero score vector.")
         return np.zeros(len(all_uids), dtype=float)
 
+    def find_penalised(miner_profiles: Dict[int, str]) -> List[int]:
+        if SKIP_METAGRAPH_MINER_ALIGNMENT:
+            logger.warning(
+                "SKIP_METAGRAPH_MINER_ALIGNMENT=True: skipping miner profile validation"
+            )
+            return []
+        if use_synthetic_data:
+            return []
+        return validate_miner_profiles({"miner_profiles": miner_profiles}, metadata_manager)
+
+    # Profiles are checked before anything is paid, so a penalised miner's
+    # claims do not take money from everyone else.
     result = score_trading(
         all_uids,
         all_hotkeys,
         trading_history,
         effective_epoch_budget,
         as_of=as_of,
+        find_penalised=find_penalised,
     )
 
     if print_stats:
         print_report(result)
 
-    miners_to_penalize: List[int] = []
-    if SKIP_METAGRAPH_MINER_ALIGNMENT:
-        logger.warning(
-            "SKIP_METAGRAPH_MINER_ALIGNMENT=True: skipping miner profile validation"
-        )
-    elif not use_synthetic_data:
-        miners_to_penalize = validate_miner_profiles(
-            {"miner_profiles": result.history.miner_profiles}, metadata_manager
-        )
-
-    weights = calculate_weights(
-        result,
-        all_uids,
-        miners_to_penalize,
-        verbose=print_stats,
-    )
+    weights = calculate_weights(result, all_uids, verbose=print_stats)
 
     if db_score_logging:
         try:

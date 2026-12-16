@@ -9,14 +9,15 @@ claims: core claims first, outer claims from what is left of the trading slice.
     s_f          = min(1, 100 * CORE_SHARE_M * rate_f * min(p_f, 1 - p_f))       per buy fill
     edge_t       = sum_k decay^k PnL_t[D-k] / sum_k decay^k Vol_t[D-k]           (k < SKILL_MEMORY_DAYS)
     multiple_t   = clip((edge_t - SKILL_RAMP_BOTTOM) / (SKILL_RAMP_TOP - SKILL_RAMP_BOTTOM), 0, 1)
-    claim_t      = CLAIM_MULTIPLE * fees_t[D] * multiple_t
+    claim_t      = CLAIM_MULTIPLE_t * fees_t[D] * multiple_t
 
 t is the tier (core or outer) and D the last complete UTC day. A position's
 core share is the fee-weighted average of its buy fills' shares; its fees, PnL
 and volume are split core / outer by that share. A position without usable
 fill data is fully outer.
 
-Dust comes off the slice first, for miners with a positive record who traded
+Miners that fail the profile check are left out before anything is paid, so
+their claims do not use up the slice. Dust then comes off the slice first, for miners with a positive record who traded
 recently but not on day D. Core claims are then paid, scaled together if they
 exceed what remains; outer claims share the rest. Anything unclaimed goes to
 BURN_UID.
@@ -34,20 +35,21 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 
 from .constants import (
     BURN_MIN_WEIGHT,
     BURN_UID,
-    CLAIM_MULTIPLE,
+    CORE_CLAIM_MULTIPLE,
     CORE_SHARE_M,
     DUST_MIN_RATIO,
     DUST_RESERVE_SHARE,
     HYGIENE_MIN_FEE_RATIO,
     HYGIENE_VOLUME_BUFFER_USD,
     INACTIVITY_EPOCHS,
+    OUTER_CLAIM_MULTIPLE,
     SKILL_DECAY,
     SKILL_MEMORY_DAYS,
     SKILL_RAMP_BOTTOM,
@@ -396,11 +398,11 @@ def skill_multiple(edge: np.ndarray) -> np.ndarray:
     return np.clip((edge - SKILL_RAMP_BOTTOM) / (SKILL_RAMP_TOP - SKILL_RAMP_BOTTOM), 0.0, 1.0)
 
 
-def dust_allocations(history: DailyHistory, reserve: float) -> np.ndarray:
+def dust_allocations(history: DailyHistory, reserve: float, allowed: np.ndarray) -> np.ndarray:
     """Dust per miner for the last day.
 
-    A miner receives dust when it has a counted trade within INACTIVITY_EPOCHS,
-    did not trade on the last day, and has a positive decayed edge. Recipients
+    A miner receives dust when it is ``allowed``, has a counted trade within
+    INACTIVITY_EPOCHS, did not trade on the last day, and has a positive decayed edge. Recipients
     are ranked by decayed PnL and paid a linear ramp from DUST_MIN_RATIO (worst)
     to 1.0 (best), so one outlier cannot flatten everyone else's dust.
     """
@@ -411,7 +413,7 @@ def dust_allocations(history: DailyHistory, reserve: float) -> np.ndarray:
     recent = np.any(history.trade_counts[-lookback:] > 0, axis=0)
     traded_now = history.trade_counts[-1] > 0
     edge = compute_edge(history.pnl, history.volume)
-    idx = np.flatnonzero(recent & ~traded_now & (edge > 0))
+    idx = np.flatnonzero(allowed & recent & ~traded_now & (edge > 0))
     if idx.size == 0:
         return out
     quality = (_decay_weights() @ history.pnl)[idx]
@@ -478,11 +480,14 @@ def score_trading(
     trading_history: Any,
     slice_usd: float,
     as_of: AsOf = None,
+    find_penalised: Optional[Callable[[Dict[int, str]], Iterable[int]]] = None,
 ) -> ScoringResult:
     """Compute the dollars each miner is paid for the last complete UTC day.
 
     ``slice_usd`` is the trading slice of daily emission in dollars. Pass
     ``as_of`` so every step of one run shares the same UTC day boundary.
+    ``find_penalised`` takes the profile ids seen per UID and returns the UIDs
+    to leave out. They are paid nothing and their claims free up the slice.
     """
     if all_uids is None or all_hotkeys is None:
         raise ValueError("all_uids and all_hotkeys are required")
@@ -491,20 +496,24 @@ def score_trading(
         raise ValueError(f"slice_usd must be a positive finite number, got {slice_usd!r}")
 
     history = build_daily_history(trading_history, all_uids, all_hotkeys, as_of=as_of)
+    penalised = set(find_penalised(history.miner_profiles)) if find_penalised else set()
+    allowed = np.array([uid not in penalised for uid in history.uids], dtype=bool)
     edge_core = compute_edge(history.core_pnl, history.core_volume)
     edge_outer = compute_edge(history.outer_pnl, history.outer_volume)
     multiple_core = skill_multiple(edge_core)
     multiple_outer = skill_multiple(edge_outer)
 
     if history.n:
-        claim_core = CLAIM_MULTIPLE * history.core_fees[-1] * multiple_core
-        claim_outer = CLAIM_MULTIPLE * history.outer_fees[-1] * multiple_outer
-        reserve = DUST_RESERVE_SHARE * CLAIM_MULTIPLE * float(history.fees[-1].sum())
+        max_core = CORE_CLAIM_MULTIPLE * history.core_fees[-1] * allowed
+        max_outer = OUTER_CLAIM_MULTIPLE * history.outer_fees[-1] * allowed
+        claim_core = max_core * multiple_core
+        claim_outer = max_outer * multiple_outer
+        reserve = DUST_RESERVE_SHARE * float((max_core + max_outer).sum())
     else:
         claim_core = np.zeros(0)
         claim_outer = np.zeros(0)
         reserve = 0.0
-    dust = dust_allocations(history, reserve)
+    dust = dust_allocations(history, reserve, allowed)
     dust, paid_core, paid_outer = settle(claim_core, claim_outer, dust, slice_value)
 
     if history.skipped:
@@ -533,16 +542,14 @@ def score_trading(
 def calculate_weights(
     result: ScoringResult,
     all_uids: List[int],
-    miners_to_penalize: Optional[List[int]] = None,
     verbose: bool = False,
 ) -> List[float]:
     """Each miner's weight is dollars paid / slice dollars; the rest goes to BURN_UID.
 
     The vector covers the trading slice only. The blend step scales it by the
     market share, so the remainder reserved for other mechanisms is not
-    BURN_UID. Penalised miners get zero and their amount is burned.
+    BURN_UID.
     """
-    penalised = set(miners_to_penalize or [])
     if BURN_UID not in set(all_uids):
         raise ValueError(f"BURN_UID ({BURN_UID}) is not in the metagraph; refusing to drop the burn remainder")
     paid = result.paid
@@ -551,7 +558,7 @@ def calculate_weights(
 
     weights: Dict[int, float] = {}
     for uid, amount in zip(result.uids, paid):
-        if uid in penalised or uid == BURN_UID or amount <= 0:
+        if uid == BURN_UID or amount <= 0:
             continue
         weights[uid] = float(amount) / result.slice_usd
     miner_weight = sum(weights.values())

@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("bittensor")
 
 from src.validator.market import loop as market_loop  # noqa: E402
+from src.validator.market.constants import OUTER_CLAIM_MULTIPLE  # noqa: E402
 from src.validator.market.storage import score_api  # noqa: E402
 
 ENDPOINT = "https://api.example.test/api/v1/trading/epoch-scores"
@@ -105,7 +106,7 @@ def test_payload_matches_table_rows_and_is_json_serializable() -> None:
     assert epoch["mp_budget"] == 15.0
     assert epoch["mp_volume"] == 1500.0
     assert epoch["total_fees"] == 17.0  # every aligned trade's fee, counted or not
-    assert epoch["mp_payouts"] == 17.5  # 1.75 x 10 for uid 2; uid 5 lost
+    assert epoch["mp_payouts"] == OUTER_CLAIM_MULTIPLE * 10.0  # uid 2; uid 5 lost
     assert epoch["mp_weight_percentage"] == 1.0
     # The general pool is not scored; its fields stay in the payload as zero.
     assert epoch["gp_budget"] == 0.0 and epoch["gp_volume"] == 0.0 and epoch["gp_fees"] == 0.0
@@ -133,8 +134,8 @@ def test_payload_matches_table_rows_and_is_json_serializable() -> None:
         "fees": 10.0,
         "pnl": 40.0,
         "roi": 0.04,
-        "payout": 17.5,
-        "subnet_weight": 0.0175,
+        "payout": OUTER_CLAIM_MULTIPLE * 10.0,
+        "subnet_weight": round(OUTER_CLAIM_MULTIPLE * 10.0 / 1000.0, 6),
     }
     assert loser["miner_uid"] == 5 and loser["account_id"] == 105
     assert loser["num_correct_predictions"] == 0

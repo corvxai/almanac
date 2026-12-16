@@ -211,7 +211,7 @@ A **1% fee** is collected on every buy. Rewards are a claim on those fees, scale
 
 Each day validators pay claims for the previous UTC day from the trading share of emission:
 
-- **Claims.** You can claim up to **1.75×** the fees you paid that day, multiplied by your skill multiple. Days you do not trade earn no claim.
+- **Claims.** You can claim up to **2×** the Almanac fees you paid that day on core volume and up to **1.5×** on outer volume, multiplied by your skill multiple for each. Only the 1% Almanac fee counts, not Polymarket's own fees. Days you do not trade earn no claim.
 - **Skill multiple.** Your edge is your profit divided by your volume over the last 30 days, with recent days weighted more (each day back counts 0.95× the day after it). Below **0.25%** edge the multiple is 0; it rises in a straight line to 1 at **1.0%** edge.
 - **Core and outer.** Each buy fill has a core share of `min(1, 100 × rate × min(p, 1 − p))`, where `p` is the fill price and `rate` is the market's Polymarket taker fee rate. With a 0.05 rate, fills between 20c and 80c are fully core; the share tapers toward 0c and 100c, and is zero in fee-free markets. Your fees, profit and volume are split into core and outer by that share, and each side has its own edge and its own claim.
 - **Payout order.** Core claims are paid first. Outer claims share what is left of the day's trading emission. If claims exceed what is available they are scaled down together; anything unclaimed is burned.

@@ -10,8 +10,13 @@ POLY_BUILDER_CODE = "0x196258757463baebc045d1adc1c9c0a55cad7ac5d09ab7b7e1eb31803
 POLY_BUILDER_CODE_SELL = "0x830937f45b056a8664783d7d50e7b0f5f188547235a65416fc9367b1f3340b78"
 
 # --- claims ----------------------------------------------------------------
-# The most a miner can claim per fee dollar, in either tier.
-CLAIM_MULTIPLE = 1.75
+# The most a miner can claim per dollar of Almanac fees (the 1% on buys), set
+# separately for each tier. Polymarket's own fees are never part of a claim.
+# Keep the core multiple at or below 2.0. Above that, a fully core trade can
+# claim more than it costs in fees (1% to Almanac plus Polymarket's taker fee,
+# which is at least another 1% of the trade at full core share).
+CORE_CLAIM_MULTIPLE = 2.0
+OUTER_CLAIM_MULTIPLE = 1.5
 
 # --- core share ------------------------------------------------------------
 # Core share of a buy fill = min(1, 100 * CORE_SHARE_M * rate * min(p, 1 - p)),
@@ -70,8 +75,10 @@ BURN_MIN_WEIGHT = 2.0 * U16_QUANT_FLOOR
 # --- Fail-fast validation --------------------------------------------------
 # These feed directly into on-chain weight setting. A bad value silently
 # corrupts payouts rather than erroring, so validate them at import time.
-if CLAIM_MULTIPLE <= 0:
-    raise ValueError(f"CLAIM_MULTIPLE must be > 0, got {CLAIM_MULTIPLE}")
+if CORE_CLAIM_MULTIPLE <= 0 or OUTER_CLAIM_MULTIPLE <= 0:
+    raise ValueError(
+        f"claim multiples must be > 0, got core {CORE_CLAIM_MULTIPLE} and outer {OUTER_CLAIM_MULTIPLE}"
+    )
 if CORE_SHARE_M < 0:
     raise ValueError(f"CORE_SHARE_M must be >= 0, got {CORE_SHARE_M}")
 if SKILL_MEMORY_DAYS < 1:

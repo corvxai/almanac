@@ -27,7 +27,8 @@ if str(_REPO_ROOT) not in sys.path:
 from src.core.constants import VALIDATOR_LOOP  # noqa: E402
 from src.validator.market.constants import (  # noqa: E402
     BURN_UID,
-    CLAIM_MULTIPLE,
+    CORE_CLAIM_MULTIPLE,
+    OUTER_CLAIM_MULTIPLE,
     TOTAL_MINER_ALPHA_PER_DAY,
 )
 from src.validator.market.scoring import (  # noqa: E402
@@ -96,9 +97,12 @@ def resolve_epoch_budget(offline: bool) -> float:
 def check_invariants(result, weights, all_uids) -> None:
     """The properties that must hold on any input."""
     history = result.history
-    fees = history.fees[-1] if history.n else np.zeros(0)
-    claimed = result.paid_core + result.paid_outer
-    assert np.all(claimed <= CLAIM_MULTIPLE * fees + 1e-6), "a miner was paid more than the claim multiple of its fees"
+    if history.n:
+        for paid, fees, multiple in (
+            (result.paid_core, history.core_fees[-1], CORE_CLAIM_MULTIPLE),
+            (result.paid_outer, history.outer_fees[-1], OUTER_CLAIM_MULTIPLE),
+        ):
+            assert np.all(paid <= multiple * fees + 1e-6), "a miner was paid more than the claim multiple of its fees"
     assert float(result.paid.sum()) <= result.slice_usd + 1e-6, "total paid exceeds the slice"
     assert np.all(np.isfinite(result.paid)) and np.all(result.paid >= 0), "non-finite or negative paid amount"
     assert abs(sum(weights) - 1.0) < 1e-9, "weights do not sum to 1"

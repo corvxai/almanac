@@ -36,7 +36,7 @@ def test_score_market_applies_budget_share_to_epoch_budget(
         seen["score_trading_slice"] = float(slice_usd)
         return SimpleNamespace(history=SimpleNamespace(miner_profiles={}))
 
-    def _calculate_weights(result, all_uids, miners_to_penalize=None, verbose=False):
+    def _calculate_weights(result, all_uids, verbose=False):
         return [1.0, 0.0]
 
     fake_scoring_module = SimpleNamespace(

@@ -13,9 +13,10 @@ from src.validator.market import scoring
 from src.validator.market.constants import (
     BURN_MIN_WEIGHT,
     BURN_UID,
-    CLAIM_MULTIPLE,
+    CORE_CLAIM_MULTIPLE,
     DUST_MIN_RATIO,
     DUST_RESERVE_SHARE,
+    OUTER_CLAIM_MULTIPLE,
     SKILL_DECAY,
     SKILL_MEMORY_DAYS,
 )
@@ -144,13 +145,13 @@ def test_claims_are_fees_times_multiple_per_tier():
         trade(4, 1, 10.0, -0.02, fills=[fill(0.50)]),     # losing: nothing
     ])
     paid = paid_by_uid(result)
-    assert paid[1] == pytest.approx(17.5)
-    assert paid[2] == pytest.approx(8.75)
-    assert paid[3] == pytest.approx(17.5)
+    assert paid[1] == pytest.approx(CORE_CLAIM_MULTIPLE * 10.0)
+    assert paid[2] == pytest.approx(CORE_CLAIM_MULTIPLE * 5.0)
+    assert paid[3] == pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)
     assert paid[4] == 0.0
     j = result.uids.index(3)
-    assert result.claim_core[j] == 0.0 and result.claim_outer[j] == pytest.approx(17.5)
-    assert float(result.claim_core.sum()) == pytest.approx(26.25)
+    assert result.claim_core[j] == 0.0 and result.claim_outer[j] == pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)
+    assert float(result.claim_core.sum()) == pytest.approx(CORE_CLAIM_MULTIPLE * 15.0)
 
 
 def test_core_and_outer_edges_are_separate():
@@ -162,7 +163,7 @@ def test_core_and_outer_edges_are_separate():
     assert result.edge_core[0] == pytest.approx(-0.02)
     assert result.edge_outer[0] == pytest.approx(0.03)
     assert result.paid_core[0] == 0.0
-    assert result.paid_outer[0] == pytest.approx(17.5)
+    assert result.paid_outer[0] == pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)
 
 
 def test_a_mixed_position_splits_fees_pnl_and_volume_by_its_share():
@@ -171,7 +172,8 @@ def test_a_mixed_position_splits_fees_pnl_and_volume_by_its_share():
     assert h.core_fees[-1, 0] == pytest.approx(5.0) and h.outer_fees[-1, 0] == pytest.approx(5.0)
     assert h.core_volume[-1, 0] == pytest.approx(500.0)
     assert h.core_pnl[-1, 0] == pytest.approx(15.0)
-    assert result.paid_core[0] == pytest.approx(8.75) and result.paid_outer[0] == pytest.approx(8.75)
+    assert result.paid_core[0] == pytest.approx(CORE_CLAIM_MULTIPLE * 5.0)
+    assert result.paid_outer[0] == pytest.approx(OUTER_CLAIM_MULTIPLE * 5.0)
 
 
 def test_no_counted_trade_yesterday_claims_nothing():
@@ -204,25 +206,25 @@ def test_today_and_future_trades_are_ignored():
 
 def _settle_case(slice_usd):
     return score([
-        trade(1, 1, 100.0, 0.03, fills=[fill(0.50)]),   # core claim 175
-        trade(2, 1, 1000.0, 0.00625),                    # outer claim 1.75 x 1000 x 0.5 = 875
+        trade(1, 1, 100.0, 0.03, fills=[fill(0.50)]),   # core claim on $100
+        trade(2, 1, 1000.0, 0.00625),                    # half multiple: outer claim on $500
     ], slice_usd)
 
 
 def test_core_is_paid_first_and_outer_shares_the_rest():
     result = _settle_case(500.0)
     paid = paid_by_uid(result)
-    assert paid[1] == pytest.approx(175.0)
-    assert paid[2] == pytest.approx(325.0)
+    assert paid[1] == pytest.approx(CORE_CLAIM_MULTIPLE * 100.0)
+    assert paid[2] == pytest.approx(500.0 - CORE_CLAIM_MULTIPLE * 100.0)
     assert result.burned_usd == pytest.approx(0.0)
 
 
 def test_unclaimed_slice_is_burned():
     result = _settle_case(5000.0)
     paid = paid_by_uid(result)
-    assert paid[1] == pytest.approx(175.0)
-    assert paid[2] == pytest.approx(875.0)
-    assert result.burned_usd == pytest.approx(3950.0)
+    assert paid[1] == pytest.approx(CORE_CLAIM_MULTIPLE * 100.0)
+    assert paid[2] == pytest.approx(OUTER_CLAIM_MULTIPLE * 500.0)
+    assert result.burned_usd == pytest.approx(5000.0 - CORE_CLAIM_MULTIPLE * 100.0 - OUTER_CLAIM_MULTIPLE * 500.0)
 
 
 def test_core_claims_above_the_slice_are_scaled_together_and_outer_gets_nothing():
@@ -243,7 +245,7 @@ def test_no_miner_is_paid_more_than_the_claim_multiple_of_its_own_fees():
         trade(2, 1, 4500.0, -0.015, fills=[fill(0.50)]),
     ])
     paid = paid_by_uid(result)
-    assert paid[1] == pytest.approx(CLAIM_MULTIPLE * 0.01)
+    assert paid[1] == pytest.approx(CORE_CLAIM_MULTIPLE * 0.01)
     assert paid[2] == 0.0
 
 
@@ -256,8 +258,8 @@ def test_total_paid_never_exceeds_the_slice():
     for slice_usd in (50.0, 2000.0, 1e7):
         result = score(trades, slice_usd)
         assert float(result.paid.sum()) <= slice_usd + 1e-6
-        fees = result.history.fees[-1]
-        assert np.all(result.paid_core + result.paid_outer <= CLAIM_MULTIPLE * fees + 1e-9)
+        assert np.all(result.paid_core <= CORE_CLAIM_MULTIPLE * result.history.core_fees[-1] + 1e-9)
+        assert np.all(result.paid_outer <= OUTER_CLAIM_MULTIPLE * result.history.outer_fees[-1] + 1e-9)
 
 
 def test_record_order_does_not_change_the_result():
@@ -278,7 +280,7 @@ def test_record_order_does_not_change_the_result():
 def test_without_fill_data_there_are_no_core_claims():
     result = score([trade(uid, 1, 20.0, 0.03) for uid in range(1, 10)])
     assert float(result.claim_core.sum()) == 0.0
-    assert float(result.claim_outer.sum()) == pytest.approx(9 * 35.0)
+    assert float(result.claim_outer.sum()) == pytest.approx(OUTER_CLAIM_MULTIPLE * 9 * 20.0)
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +296,7 @@ def _dust_case(days_since_last_trade):
 def test_a_miner_who_stops_keeps_dust_while_inside_the_lookback():
     result = _dust_case(2)  # last trade two days ago: not yesterday
     dust = dict(zip(result.uids, result.dust))
-    assert dust[2] == pytest.approx(DUST_RESERVE_SHARE * CLAIM_MULTIPLE * 50.0)
+    assert dust[2] == pytest.approx(DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 50.0)
     assert dust[1] == 0.0
     assert _dust_case(10).dust[result.uids.index(2)] > 0.0
 
@@ -320,7 +322,7 @@ def test_dust_is_ranked_by_decayed_pnl_from_the_minimum_ratio_to_one():
     dust = dict(zip(*(lambda r: (r.uids, r.dust))(score(trades))))
     assert dust[2] < dust[3] < dust[4]
     assert dust[2] / dust[4] == pytest.approx(DUST_MIN_RATIO)
-    assert dust[2] + dust[3] + dust[4] == pytest.approx(DUST_RESERVE_SHARE * CLAIM_MULTIPLE * 100.0)
+    assert dust[2] + dust[3] + dust[4] == pytest.approx(DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 100.0)
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +335,7 @@ def test_hygiene_flags_exclude_a_position():
     within_buffers = trade(3, 1, 9.0, 0.03, expected_fees=10.0, expected_volume=900.0 - 5.0)
     paid = paid_by_uid(score([topped_up, underpaid, within_buffers]))
     assert paid[1] == 0.0 and paid[2] == 0.0
-    assert paid[3] == pytest.approx(CLAIM_MULTIPLE * 9.0)
+    assert paid[3] == pytest.approx(OUTER_CLAIM_MULTIPLE * 9.0)
 
 
 def test_a_flagged_loss_still_lowers_edge_and_a_flagged_win_does_not_raise_it():
@@ -362,14 +364,46 @@ def test_ineligible_general_pool_incomplete_and_misaligned_trades_do_not_count()
     assert set(result.uids) == {1, 7, 8}  # aligned miners are tracked even when nothing counts
 
 
-def test_penalised_miners_get_zero_weight_and_their_amount_is_burned():
-    result = score([trade(1, 1, 100.0, 0.03), trade(2, 1, 100.0, 0.03)])
-    free = scoring.calculate_weights(result, UIDS)
-    penalised = scoring.calculate_weights(result, UIDS, [2])
-    assert free[1] == pytest.approx(175.0 / SLICE) and free[2] == pytest.approx(175.0 / SLICE)
-    assert penalised[2] == 0.0
-    assert penalised[1] == pytest.approx(175.0 / SLICE)
-    assert penalised[BURN_UID] == pytest.approx(free[BURN_UID] + 175.0 / SLICE)
+def score_without(trades, penalised, slice_usd=SLICE):
+    return scoring.score_trading(
+        UIDS, HOTKEYS, trades, slice_usd, as_of=AS_OF, find_penalised=lambda profiles: penalised
+    )
+
+
+def test_penalised_miners_are_paid_nothing_and_unclaimed_money_is_burned():
+    trades = [trade(1, 1, 100.0, 0.03), trade(2, 1, 100.0, 0.03)]
+    weights = scoring.calculate_weights(score_without(trades, [2]), UIDS)
+    assert weights[1] == pytest.approx(OUTER_CLAIM_MULTIPLE * 100.0 / SLICE)
+    assert weights[2] == 0.0
+    assert weights[BURN_UID] == pytest.approx(1.0 - OUTER_CLAIM_MULTIPLE * 100.0 / SLICE)
+
+
+@pytest.mark.parametrize("fills", [None, [fill(0.50)]])
+def test_penalised_claims_do_not_take_money_from_other_miners(fills):
+    trades = [trade(uid, 1, 100.0, 0.03, fills=fills) for uid in (1, 2)]
+    # The slice covers one full claim. Both claims together would be scaled to half.
+    claim = (CORE_CLAIM_MULTIPLE if fills else OUTER_CLAIM_MULTIPLE) * 100.0
+    assert paid_by_uid(score(trades, claim))[1] == pytest.approx(claim / 2)
+    paid = paid_by_uid(score_without(trades, [2], claim))
+    assert paid[1] == pytest.approx(claim)
+    assert paid[2] == 0.0
+
+
+def test_penalised_miners_get_no_dust_and_do_not_fund_it():
+    trades = [trade(1, 1, 50.0, 0.03), trade(2, 1, 50.0, 0.03), trade(3, 3, 5.0, 0.03), trade(4, 3, 5.0, 0.03)]
+    result = score_without(trades, [2, 4])
+    dust = dict(zip(result.uids, result.dust))
+    assert dust[4] == 0.0
+    assert dust[3] == pytest.approx(DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 50.0)
+
+
+def test_core_and_outer_claims_use_their_own_multiple(monkeypatch):
+    monkeypatch.setattr(scoring, "CORE_CLAIM_MULTIPLE", 2.0)
+    monkeypatch.setattr(scoring, "OUTER_CLAIM_MULTIPLE", 1.5)
+    # Core share at 90c and a 0.05 rate is 0.5: $50 of fees on each side.
+    result = score([trade(1, 1, 100.0, 0.03, fills=[fill(0.90)])])
+    assert result.paid_core[0] == pytest.approx(100.0)
+    assert result.paid_outer[0] == pytest.approx(75.0)
 
 
 def test_miner_profiles_are_collected_for_the_profile_check():
@@ -406,7 +440,7 @@ def test_unreadable_records_are_skipped_and_counted(field, value, reason):
     bad = trade(2, 1, 10.0, 0.03, **{field: value})
     result = score([good, bad])
     assert result.history.skipped == {reason: 1}
-    assert paid_by_uid(result) == {1: pytest.approx(17.5)}
+    assert paid_by_uid(result) == {1: pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)}
     assert np.all(np.isfinite(result.paid))
 
 
@@ -415,7 +449,7 @@ def test_non_object_records_and_duplicates_are_dropped():
     replacement = dict(first, actual_fees=20.0, expected_fees=20.0, volume=2000.0, expected_volume=2000.0, pnl=60.0)
     result = score([first, None, "junk", 5, replacement])
     assert result.history.skipped == {"not_an_object": 3, "duplicate_position_id": 1}
-    assert paid_by_uid(result) == {1: pytest.approx(35.0)}  # the last record for the id wins
+    assert paid_by_uid(result) == {1: pytest.approx(OUTER_CLAIM_MULTIPLE * 20.0)}  # the last record for the id wins
 
 
 def test_zero_volume_positions_do_not_count():
@@ -453,7 +487,7 @@ def test_the_burn_uid_hotkey_is_never_scored():
 
 def test_trading_history_may_be_a_wrapped_payload_and_must_be_a_list():
     wrapped = {"data": [trade(1, 1, 10.0, 0.03)]}
-    assert paid_by_uid(score(wrapped)) == {1: pytest.approx(17.5)}
+    assert paid_by_uid(score(wrapped)) == {1: pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)}
     with pytest.raises(ValueError):
         score({"rows": []})
     with pytest.raises(ValueError):
@@ -475,9 +509,9 @@ def test_weight_is_paid_over_slice_and_the_burn_uid_holds_the_remainder():
     weights = scoring.calculate_weights(result, UIDS)
     assert len(weights) == N_UIDS
     assert sum(weights) == pytest.approx(1.0)
-    assert weights[1] == pytest.approx(175.0 / SLICE)
-    assert weights[2] == pytest.approx(175.0 / SLICE)
-    assert weights[BURN_UID] == pytest.approx(1.0 - 350.0 / SLICE)
+    assert weights[1] == pytest.approx(OUTER_CLAIM_MULTIPLE * 100.0 / SLICE)
+    assert weights[2] == pytest.approx(OUTER_CLAIM_MULTIPLE * 100.0 / SLICE)
+    assert weights[BURN_UID] == pytest.approx(1.0 - OUTER_CLAIM_MULTIPLE * 200.0 / SLICE)
     assert all(w == 0.0 for uid, w in enumerate(weights) if uid not in (1, 2, BURN_UID))
 
 
@@ -498,7 +532,7 @@ def test_weights_follow_the_order_of_all_uids():
     result = score([trade(3, 1, 100.0, 0.03)])
     order = [BURN_UID, 7, 3]
     weights = scoring.calculate_weights(result, order)
-    assert weights[2] == pytest.approx(175.0 / SLICE)
+    assert weights[2] == pytest.approx(OUTER_CLAIM_MULTIPLE * 100.0 / SLICE)
     assert weights[1] == 0.0
 
 
@@ -543,7 +577,7 @@ def test_out_of_range_and_unhashable_values_are_skipped_and_counted(field, value
     bad = trade(2, 1, 10.0, 0.03, **{field: value})
     result = score([good, bad])
     assert result.history.skipped == {reason: 1}
-    assert paid_by_uid(result) == {1: pytest.approx(17.5)}
+    assert paid_by_uid(result) == {1: pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)}
 
 
 def test_a_missing_expectation_counts_as_zero():
@@ -553,7 +587,7 @@ def test_a_missing_expectation_counts_as_zero():
     assert float(flagged.paid.sum()) == 0.0
     # Missing expected_fees: the fee check cannot fire.
     counted = score([trade(1, 1, 10.0, 0.03, expected_fees=None)])
-    assert paid_by_uid(counted) == {1: pytest.approx(17.5)}
+    assert paid_by_uid(counted) == {1: pytest.approx(OUTER_CLAIM_MULTIPLE * 10.0)}
 
 
 def test_a_huge_number_inside_a_fill_makes_the_fill_unusable():
@@ -586,7 +620,7 @@ def test_a_counted_trade_on_the_last_day_means_no_dust_however_small():
         trade(2, 3, 5.0, 0.03),
     ])
     assert float(result.dust.sum()) == 0.0
-    assert paid_by_uid(result)[2] == pytest.approx(CLAIM_MULTIPLE * 0.005)
+    assert paid_by_uid(result)[2] == pytest.approx(OUTER_CLAIM_MULTIPLE * 0.005)
 
 
 # ---------------------------------------------------------------------------
@@ -639,10 +673,10 @@ def test_score_market_end_to_end_with_real_scoring(monkeypatch):
 
     assert weights.shape == (N_UIDS,)
     assert float(weights.sum()) == pytest.approx(1.0)
-    assert weights[1] == pytest.approx(175.0 / 5000.0)   # core claim on a $5,000 slice
+    assert weights[1] == pytest.approx(CORE_CLAIM_MULTIPLE * 100.0 / 5000.0)   # core claim on a $5,000 slice
     assert weights[2] == 0.0                              # on-chain profile does not match: penalised
     assert weights[3] == 0.0                              # losing
-    assert weights[BURN_UID] == pytest.approx(1.0 - 175.0 / 5000.0)
+    assert weights[BURN_UID] == pytest.approx(1.0 - CORE_CLAIM_MULTIPLE * 100.0 / 5000.0)
     assert posted["url"].endswith("/api/v1/trading/epoch-scores")
     assert {row["miner_uid"] for row in posted["json"]["traders"]} == {1, 2, 3}
     assert posted["json"]["epoch"]["mp_fees"] == 300.0
