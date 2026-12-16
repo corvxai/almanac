@@ -12,10 +12,8 @@ POLY_BUILDER_CODE_SELL = "0x830937f45b056a8664783d7d50e7b0f5f188547235a65416fc93
 # --- claims ----------------------------------------------------------------
 # The most a miner can claim per dollar of Almanac fees (the 1% on buys), set
 # separately for each tier. Polymarket's own fees are never part of a claim.
-# Keep the core multiple at or below 2.0. Above that, a fully core taker buy can
-# claim more than it costs in fees (1% to Almanac plus Polymarket's taker fee,
-# which is at least another 1% of the trade at full core share). Resting orders
-# pay no Polymarket fee, and trades that are partly outer pay less of it.
+# A claim is scaled by the miner's skill multiple, so a miner without a positive
+# edge claims nothing. Keep the core multiple at or below 2.0.
 CORE_CLAIM_MULTIPLE = 2.0
 OUTER_CLAIM_MULTIPLE = 1.5
 
@@ -31,10 +29,9 @@ SKILL_MEMORY_DAYS = 30
 SKILL_DECAY = 0.95
 # Edge below this claims nothing.
 SKILL_RAMP_BOTTOM = 0.0025
-# Edge at which the skill multiple reaches 1. Launch value.
-# Target is 0.0125. Raise it once core claims have averaged at least half of the
-# trading slice for 14 days. Changing it changes weights: bump weights_version_key
-# and announce the date in advance.
+# Edge at which the skill multiple reaches 1. Launch value; the target is 0.0125.
+# Changing it changes weights: bump weights_version_key and announce the date in
+# advance.
 SKILL_RAMP_TOP = 0.01
 
 # Days of trade history to request. One more than the skill memory: the API

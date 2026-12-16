@@ -18,10 +18,10 @@ bought, even if part of the position was sold early. A position without usable
 fill data is fully outer.
 
 Miners that fail the profile check are left out before anything is paid, so
-their claims do not use up the slice. Dust then comes off the slice first, for miners with a positive record who traded
-recently but not on day D. Core claims are then paid, scaled together if they
-exceed what remains; outer claims share the rest. Anything unclaimed goes to
-BURN_UID.
+their claims do not use up the slice. Dust then comes off the slice first, for
+miners with a positive record who traded recently but not on day D. Core claims
+are then paid, scaled together if they exceed what remains; outer claims share
+the rest. Anything unclaimed goes to BURN_UID.
 
 STATELESS
 ---------
