@@ -349,6 +349,10 @@ def score_market(
     that as "skip the Almanac Market mechanism for this epoch". Any non-fatal error inside
     scoring will propagate normally.
     """
+    # Pin the UTC day boundary once for the whole scoring run, before the fetch:
+    # a run that crosses midnight must not score a day it only partly fetched.
+    as_of = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+
     try:
         trading_history = fetch_trading_history(
             network=network,
@@ -404,8 +408,6 @@ def score_market(
         all_uids = [int(uid) for uid in metagraph.uids.tolist()]
     all_hotkeys = metagraph.hotkeys
 
-    # Pin the UTC day boundary once for the whole scoring run.
-    as_of = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     if SKIP_METAGRAPH_MINER_ALIGNMENT:
         logger.warning(
             "SKIP_METAGRAPH_MINER_ALIGNMENT=True: accepting trades whose "

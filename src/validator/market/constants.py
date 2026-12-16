@@ -12,9 +12,10 @@ POLY_BUILDER_CODE_SELL = "0x830937f45b056a8664783d7d50e7b0f5f188547235a65416fc93
 # --- claims ----------------------------------------------------------------
 # The most a miner can claim per dollar of Almanac fees (the 1% on buys), set
 # separately for each tier. Polymarket's own fees are never part of a claim.
-# Keep the core multiple at or below 2.0. Above that, a fully core trade can
+# Keep the core multiple at or below 2.0. Above that, a fully core taker buy can
 # claim more than it costs in fees (1% to Almanac plus Polymarket's taker fee,
-# which is at least another 1% of the trade at full core share).
+# which is at least another 1% of the trade at full core share). Resting orders
+# pay no Polymarket fee, and trades that are partly outer pay less of it.
 CORE_CLAIM_MULTIPLE = 2.0
 OUTER_CLAIM_MULTIPLE = 1.5
 

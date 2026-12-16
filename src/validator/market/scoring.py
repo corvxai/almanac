@@ -13,7 +13,8 @@ claims: core claims first, outer claims from what is left of the trading slice.
 
 t is the tier (core or outer) and D the last complete UTC day. A position's
 core share is the fee-weighted average of its buy fills' shares; its fees, PnL
-and volume are split core / outer by that share. A position without usable
+and volume are split core / outer by that share. Volume is the full amount
+bought, even if part of the position was sold early. A position without usable
 fill data is fully outer.
 
 Miners that fail the profile check are left out before anything is paid, so
@@ -158,6 +159,19 @@ def position_core_share(buy_fills: Any) -> Tuple[float, int]:
     return min(max(weighted / total, 0.0), 1.0), bad
 
 
+def amount_bought(volume: float, buy_fills: Any) -> float:
+    """What a position cost in total, never less than the reported ``volume``.
+
+    The API reports the cost of what is still held, which drops when part of a
+    position is sold. The buy fills keep the full amount, so profit is measured
+    against everything that was bought.
+    """
+    if not isinstance(buy_fills, list):
+        return volume
+    notionals = (_num(fill.get("notional")) for fill in buy_fills if isinstance(fill, dict))
+    return max(volume, sum(n for n in notionals if n is not None and n > 0.0))
+
+
 # ---------------------------------------------------------------------------
 # History
 # ---------------------------------------------------------------------------
@@ -242,9 +256,9 @@ def build_daily_history(
 
     A position counts when its ``miner_id`` and ``miner_hotkey`` match the
     metagraph, the API marks it reward-eligible, it passes both hygiene flags
-    and it has a positive fee and volume. A position flagged by hygiene earns
-    nothing, but a loss on it still counts against PnL so the loss cannot be
-    removed from the skill signal by making the position ineligible.
+    and it has a positive fee and volume. A position flagged by hygiene, or
+    reported with no volume, earns nothing, but a loss on it still counts
+    against PnL so the loss cannot be removed from the skill signal.
 
     Records that cannot be read (bad numbers, bad timestamps, duplicates) are
     skipped and counted in ``skipped``.
@@ -336,16 +350,17 @@ def build_daily_history(
         # core_fees, outer_fees, core_pnl, outer_pnl, core_vol, outer_vol, all_fees, count, correct
         cell = cells.setdefault(miner_id, {}).setdefault(idx, [0.0] * 9)
         cell[6] += fees
+        if eligible and not flagged and fees > 0.0 and volume <= 0.0:
+            skipped["zero_volume"] += 1
+            flagged = True
         if eligible and not flagged and fees > 0.0:
-            if volume <= 0.0:
-                skipped["zero_volume"] += 1
-                continue
             cell[0] += share * fees
             cell[1] += (1.0 - share) * fees
             cell[2] += share * pnl
             cell[3] += (1.0 - share) * pnl
-            cell[4] += share * volume
-            cell[5] += (1.0 - share) * volume
+            bought = amount_bought(volume, trade.get("buy_fills"))
+            cell[4] += share * bought
+            cell[5] += (1.0 - share) * bought
             cell[7] += 1
             cell[8] += 1 if pnl > 0.0 else 0
         elif flagged:

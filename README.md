@@ -179,7 +179,7 @@ There are **two independent miner tracks**. Pick one (you can do both with the s
 
 | Track | What you do | How you earn | Entrypoint |
 |---|---|---|---|
-| **[Almanac Market](#almanac-market-miners)** | Trade prediction markets on [almanac.market](https://beta.almanac.market) | ROI + qualified volume over a rolling window | `python3 scripts/run_market_miner.py` |
+| **[Almanac Market](#almanac-market-miners)** | Trade prediction markets on [almanac.market](https://beta.almanac.market) | Daily claims on the Almanac fees you pay, scaled by your trading edge | `python3 scripts/run_market_miner.py` |
 | **[Almanac Forecasting](#almanac-forecasting-miners)** | Submit a forecasting agent via the portal | Sustained accuracy / calibrated forecasts | `python3 miner/cli.py` |
 
 ### Shared prerequisites
@@ -209,14 +209,14 @@ A **1% fee** is collected on every buy. Rewards are a claim on those fees, scale
 
 #### How trading is scored
 
-Each day validators pay claims for the previous UTC day from the trading share of emission:
+Each day validators pay claims for the previous UTC day from the trading share of emission. A position counts on the day it completes:
 
-- **Claims.** You can claim up to **2×** the Almanac fees you paid that day on core volume and up to **1.5×** on outer volume, multiplied by your skill multiple for each. Only the 1% Almanac fee counts, not Polymarket's own fees. Days you do not trade earn no claim.
-- **Skill multiple.** Your edge is your profit divided by your volume over the last 30 days, with recent days weighted more (each day back counts 0.95× the day after it). Below **0.25%** edge the multiple is 0; it rises in a straight line to 1 at **1.0%** edge.
+- **Claims.** You can claim up to **2×** the Almanac fees on your core volume that completed that day and up to **1.5×** the fees on your outer volume, multiplied by your skill multiple for each. Only the 1% Almanac fee counts, not Polymarket's own fees. Days when none of your positions complete earn no claim.
+- **Skill multiple.** Your edge is your profit divided by the total amount you bought over the last 30 days, with recent days weighted more (each day back counts 0.95× the day after it). Below **0.25%** edge the multiple is 0; it rises in a straight line to 1 at **1.0%** edge.
 - **Core and outer.** Each buy fill has a core share of `min(1, 100 × rate × min(p, 1 − p))`, where `p` is the fill price and `rate` is the market's Polymarket taker fee rate. With a 0.05 rate, fills between 20c and 80c are fully core; the share tapers toward 0c and 100c, and is zero in fee-free markets. Your fees, profit and volume are split into core and outer by that share, and each side has its own edge and its own claim.
-- **Payout order.** Core claims are paid first. Outer claims share what is left of the day's trading emission. If claims exceed what is available they are scaled down together; anything unclaimed is burned.
-- **Short breaks.** If you have a positive record and traded within the last 10 days, you keep a small weight on days you do not trade.
-- **Eligibility.** A position counts when it is completed, reward-eligible, and its volume and fees match what was placed through Almanac. Positions topped up or with fees underpaid outside Almanac earn nothing, and a loss on one still counts against your edge.
+- **Payout order.** A small reserve for short breaks comes off first (see below). Core claims are paid next. Outer claims share what is left of the day's trading emission. If claims exceed what is available they are scaled down together; anything unclaimed is burned.
+- **Short breaks.** If you have a positive record and had a position complete within the last 10 days, you keep a small weight on days when none complete.
+- **Eligibility.** A position counts when it is completed, reward-eligible, and its volume and fees match what was placed through Almanac. Positions topped up or with fees underpaid outside Almanac earn nothing, and a loss on one still counts against your edge. Your on-chain Polymarket ID must match the Almanac account that made the trades. If it is missing or does not match, or your UID traded from more than one account in the last 30 days, you earn nothing.
 
 #### 1. Create and fund an Almanac Market account
 

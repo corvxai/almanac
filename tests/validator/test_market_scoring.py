@@ -316,6 +316,21 @@ def test_dust_needs_a_positive_edge():
     assert float(result.dust.sum()) == 0.0
 
 
+def test_dust_ranks_by_profit_not_by_edge():
+    trades = [trade(1, 1, 100.0, 0.03)]
+    trades += [trade(2, 3, 1.0, 0.10), trade(3, 3, 50.0, 0.02)]  # $10 at 10% edge, $100 at 2% edge
+    result = score(trades)
+    dust = dict(zip(result.uids, result.dust))
+    assert dust[3] > dust[2] > 0.0
+
+
+def test_dust_comes_off_the_slice_before_core_claims():
+    trades = [trade(1, 1, 1000.0, 0.03, fills=[fill(0.50)]), trade(2, 3, 5.0, 0.03)]
+    result = score(trades, 500.0)
+    assert float(result.dust.sum()) > 0.0
+    assert float(result.paid_core.sum()) == pytest.approx(500.0 - float(result.dust.sum()))
+
+
 def test_dust_is_ranked_by_decayed_pnl_from_the_minimum_ratio_to_one():
     trades = [trade(1, 1, 100.0, 0.03)]
     trades += [trade(2, 3, 5.0, 0.01), trade(3, 3, 5.0, 0.02), trade(4, 3, 5.0, 0.04)]
@@ -346,6 +361,34 @@ def test_a_flagged_loss_still_lowers_edge_and_a_flagged_win_does_not_raise_it():
     assert score([good, flagged_win]).edge_outer[0] == pytest.approx(0.01)
     assert score([good, flagged_loss]).edge_outer[0] == pytest.approx(0.0)  # +10 - 10 over 1000
     assert score([good, flagged_loss]).history.fees[-1, 0] == pytest.approx(10.0)
+
+
+def test_edge_is_measured_against_the_full_amount_bought():
+    # $1,000 bought for a $10 profit, then 90% sold early: the API reports $100 of volume.
+    held = trade(1, 1, 10.0, 0.01, fills=[fill(0.50, notional=600.0), fill(0.50, notional=400.0)])
+    sold_early = dict(held, volume=100.0)
+    for position in (held, sold_early):
+        result = score([position])
+        assert result.edge_core[0] == pytest.approx(0.01)
+        assert result.history.core_volume[-1, 0] == pytest.approx(1000.0)
+
+
+def test_amount_bought_falls_back_to_the_reported_volume():
+    assert scoring.amount_bought(100.0, None) == 100.0
+    assert scoring.amount_bought(100.0, []) == 100.0
+    assert scoring.amount_bought(100.0, [fill(0.50, notional=40.0)]) == 100.0  # never lower than reported
+    assert scoring.amount_bought(100.0, ["bad", {"notional": "x"}, {"notional": -5.0}, {"notional": 150.0}]) == 150.0
+
+
+def test_a_position_with_no_volume_earns_nothing_but_its_loss_counts():
+    good = trade(1, 1, 10.0, 0.01)
+    no_volume = dict(volume=0.0, expected_volume=10.0)
+    win = score([good, trade(1, 1, 10.0, 0.0, pnl=500.0, **no_volume)])
+    loss = score([good, trade(1, 1, 10.0, 0.0, pnl=-10.0, **no_volume)])
+    assert win.edge_outer[0] == pytest.approx(0.01)
+    assert win.history.fees[-1, 0] == pytest.approx(10.0)
+    assert loss.edge_outer[0] == pytest.approx(0.0)
+    assert loss.history.skipped == {"zero_volume": 1}
 
 
 def test_ineligible_general_pool_incomplete_and_misaligned_trades_do_not_count():
@@ -680,6 +723,76 @@ def test_score_market_end_to_end_with_real_scoring(monkeypatch):
     assert posted["url"].endswith("/api/v1/trading/epoch-scores")
     assert {row["miner_uid"] for row in posted["json"]["traders"]} == {1, 2, 3}
     assert posted["json"]["epoch"]["mp_fees"] == 300.0
+
+
+def test_score_market_pins_the_day_before_fetching(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.validator.market import loop as market_loop
+
+    class Clock(datetime):
+        current = datetime(2026, 12, 14, 23, 59, 50, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current
+
+    def fetch(**kwargs):
+        Clock.current = datetime(2026, 12, 15, 0, 0, 10, tzinfo=timezone.utc)  # midnight passes mid-fetch
+        return []
+
+    seen = {}
+
+    def fake_score_trading(*args, as_of=None, **kwargs):
+        seen["as_of"] = as_of
+        return scoring_result
+
+    scoring_result = score([])
+    monkeypatch.setattr(market_loop, "datetime", Clock)
+    monkeypatch.setattr(market_loop, "fetch_trading_history", fetch)
+    monkeypatch.setattr(market_loop, "fetch_tao_price", lambda: 100.0)
+    monkeypatch.setattr(market_loop, "compute_epoch_budget", lambda metagraph, tao_price_usd: 1000.0)
+    monkeypatch.setattr(scoring, "score_trading", fake_score_trading)
+    market_loop.score_market(
+        network="finney",
+        wallet=None,
+        keypair=None,
+        metagraph=SimpleNamespace(uids=SimpleNamespace(tolist=lambda: UIDS), hotkeys=HOTKEYS),
+        metadata_manager=None,
+        print_stats=False,
+    )
+    assert seen["as_of"] == datetime(2026, 12, 14, tzinfo=timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Fetch and budget guards
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("moving_price", [0.0, -1.0, float("nan"), float("inf")])
+def test_an_unusable_alpha_price_is_an_error(moving_price):
+    from types import SimpleNamespace
+
+    from src.validator.market.loop import compute_epoch_budget
+
+    with pytest.raises(ValueError):
+        compute_epoch_budget(SimpleNamespace(moving_price=moving_price), 100.0)
+
+
+def test_a_stuck_cursor_is_an_error_not_a_short_history(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.validator.market import loop as market_loop
+
+    def fake_get(url, params, **kwargs):
+        data = [] if "cursor" in params else [{"position_id": 1}]
+        body = {"success": True, "data": data, "meta": {"pagination": {"next_cursor": "same"}}}
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: body)
+
+    monkeypatch.setattr(market_loop.requests, "get", fake_get)
+    monkeypatch.setattr(market_loop.time, "sleep", lambda seconds: None)
+    keypair = SimpleNamespace(ss58_address="5Validator", sign=lambda message: b"\x01")
+    with pytest.raises(RuntimeError):
+        market_loop.fetch_trading_history(network="finney", keypair=keypair, metagraph=None)
 
 
 # --- replay tool -----------------------------------------------------------
