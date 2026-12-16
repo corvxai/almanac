@@ -378,6 +378,7 @@ class TradingSimulator:
             'token_id': False, # not used for simulation
             'date_created': date.strftime('%Y-%m-%d'),
             'volume': round(stake, 2),
+            'expected_volume': round(stake, 2),
             'expected_fees': round(stake * FEE_RATE, 2),
             'actual_fees': round(stake * FEE_RATE, 2),
             'pnl': round(profit, 2),
@@ -386,7 +387,14 @@ class TradingSimulator:
             'completed_at': (date + timedelta(days=int(self.rng.integers(1, 4)))).strftime('%Y-%m-%d'),
             'trade_type': self.rng.choice(['buy', 'sell']),
             'price': round(self.rng.uniform(0.3, 0.8), 1),
-            'is_reward_eligible': True
+            'is_reward_eligible': True,
+            # One buy fill at the price implied by the decimal odds.
+            'buy_fills': [{
+                'price': round(min(max(1.0 / odds, 0.01), 0.99), 4),
+                'notional': round(stake, 2),
+                'fee': round(stake * FEE_RATE, 2),
+                'taker_fee_rate': 0.05,
+            }],
         }
         
         self.trade_id_counter += 1
