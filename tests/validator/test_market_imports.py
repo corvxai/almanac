@@ -21,6 +21,7 @@ def test_constants_module_loads_known_values() -> None:
     assert isinstance(constants.POLY_BUILDER_CODE_SELL, str)
     assert constants.CORE_CLAIM_MULTIPLE == 2.0
     assert constants.OUTER_CLAIM_MULTIPLE == 1.5
+    assert constants.MINER_CAP_SHARE == 0.20
     assert constants.CORE_SHARE_M == 1.0
     assert constants.SKILL_MEMORY_DAYS == 30
     assert constants.SKILL_DECAY == 0.95
@@ -28,6 +29,7 @@ def test_constants_module_loads_known_values() -> None:
     assert constants.SKILL_RAMP_TOP == 0.01
     assert constants.HISTORY_DAYS == 31
     assert constants.DUST_RESERVE_SHARE == 0.0025
+    assert constants.DUST_MAX_MINER_SHARE == 0.10
     assert constants.INACTIVITY_EPOCHS == 10
     assert constants.SKIP_METAGRAPH_MINER_ALIGNMENT is False
 

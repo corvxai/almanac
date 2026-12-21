@@ -16,6 +16,9 @@ POLY_BUILDER_CODE_SELL = "0x830937f45b056a8664783d7d50e7b0f5f188547235a65416fc93
 # edge claims nothing. Keep the core multiple at or below 2.0.
 CORE_CLAIM_MULTIPLE = 2.0
 OUTER_CLAIM_MULTIPLE = 1.5
+# The most one miner's claims can add up to, as a share of the day's trading
+# slice. What a miner cannot claim above it stays available to other miners.
+MINER_CAP_SHARE = 0.20
 
 # --- core share ------------------------------------------------------------
 # Core share of a buy fill = min(1, 100 * CORE_SHARE_M * rate * min(p, 1 - p)),
@@ -51,6 +54,9 @@ HYGIENE_MIN_FEE_RATIO = 0.9
 DUST_RESERVE_SHARE = 0.0025
 # Worst-ranked dust recipient gets this fraction of the best-ranked one's dust.
 DUST_MIN_RATIO = 0.25
+# The most of the reserve one miner can receive, however few miners share it.
+# Dust is there to keep a miner's weight above zero, not to replace trading.
+DUST_MAX_MINER_SHARE = 0.10
 # Dust is paid to miners who traded within this many epochs.
 INACTIVITY_EPOCHS = 10
 # Below ~1/65535 of the largest weight, u16 quantisation in set_weights rounds
@@ -77,6 +83,8 @@ if CORE_CLAIM_MULTIPLE <= 0 or OUTER_CLAIM_MULTIPLE <= 0:
     raise ValueError(
         f"claim multiples must be > 0, got core {CORE_CLAIM_MULTIPLE} and outer {OUTER_CLAIM_MULTIPLE}"
     )
+if not 0.0 < MINER_CAP_SHARE <= 1.0:
+    raise ValueError(f"MINER_CAP_SHARE must be in (0, 1], got {MINER_CAP_SHARE}")
 if CORE_SHARE_M < 0:
     raise ValueError(f"CORE_SHARE_M must be >= 0, got {CORE_SHARE_M}")
 if SKILL_MEMORY_DAYS < 1:
@@ -91,6 +99,8 @@ if not 0.0 <= DUST_RESERVE_SHARE < 1.0:
     raise ValueError(f"DUST_RESERVE_SHARE must be in [0, 1), got {DUST_RESERVE_SHARE}")
 if not 0.0 < DUST_MIN_RATIO <= 1.0:
     raise ValueError(f"DUST_MIN_RATIO must be in (0, 1], got {DUST_MIN_RATIO}")
+if not 0.0 < DUST_MAX_MINER_SHARE <= 1.0:
+    raise ValueError(f"DUST_MAX_MINER_SHARE must be in (0, 1], got {DUST_MAX_MINER_SHARE}")
 if INACTIVITY_EPOCHS < 1:
     raise ValueError(f"INACTIVITY_EPOCHS must be >= 1, got {INACTIVITY_EPOCHS}")
 if not 0.0 <= BURN_MIN_WEIGHT <= 1.0:

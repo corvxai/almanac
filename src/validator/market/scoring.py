@@ -18,7 +18,8 @@ bought, even if part of the position was sold early. A position without usable
 fill data is fully outer.
 
 Miners that fail the profile check are left out before anything is paid, so
-their claims do not use up the slice. Dust then comes off the slice first, for
+their claims do not use up the slice. Each remaining miner's claims are limited
+to MINER_CAP_SHARE of the slice, core first. Dust then comes off the slice first, for
 miners with a positive record who traded recently but not on day D. Core claims
 are then paid, scaled together if they exceed what remains; outer claims share
 the rest. Anything unclaimed goes to BURN_UID.
@@ -45,11 +46,13 @@ from .constants import (
     BURN_UID,
     CORE_CLAIM_MULTIPLE,
     CORE_SHARE_M,
+    DUST_MAX_MINER_SHARE,
     DUST_MIN_RATIO,
     DUST_RESERVE_SHARE,
     HYGIENE_MIN_FEE_RATIO,
     HYGIENE_VOLUME_BUFFER_USD,
     INACTIVITY_EPOCHS,
+    MINER_CAP_SHARE,
     OUTER_CLAIM_MULTIPLE,
     SKILL_DECAY,
     SKILL_MEMORY_DAYS,
@@ -417,9 +420,11 @@ def dust_allocations(history: DailyHistory, reserve: float, allowed: np.ndarray)
     """Dust per miner for the last day.
 
     A miner receives dust when it is ``allowed``, has a counted trade within
-    INACTIVITY_EPOCHS, did not trade on the last day, and has a positive decayed edge. Recipients
-    are ranked by decayed PnL and paid a linear ramp from DUST_MIN_RATIO (worst)
-    to 1.0 (best), so one outlier cannot flatten everyone else's dust.
+    INACTIVITY_EPOCHS, did not trade on the last day, and has a positive decayed
+    edge. Recipients are ranked by decayed PnL and paid a linear ramp from 1.0
+    (best) down to DUST_MIN_RATIO (worst), so one outlier cannot flatten everyone
+    else's dust. The best-ranked miner gets at most DUST_MAX_MINER_SHARE of the
+    reserve: with few recipients the rest of the reserve is not paid out.
     """
     out = np.zeros(history.n)
     if history.n == 0 or reserve <= 0:
@@ -432,9 +437,9 @@ def dust_allocations(history: DailyHistory, reserve: float, allowed: np.ndarray)
     if idx.size == 0:
         return out
     quality = (_decay_weights() @ history.pnl)[idx]
-    order = np.argsort(np.argsort(quality, kind="stable"), kind="stable")  # 0 = worst
-    ramp = DUST_MIN_RATIO + (1.0 - DUST_MIN_RATIO) * order / max(idx.size - 1, 1)
-    out[idx] = reserve * ramp / ramp.sum()
+    below_best = idx.size - 1 - np.argsort(np.argsort(quality, kind="stable"), kind="stable")  # 0 = best
+    ramp = 1.0 - (1.0 - DUST_MIN_RATIO) * below_best / max(idx.size - 1, 1)
+    out[idx] = reserve * ramp / max(ramp.sum(), 1.0 / DUST_MAX_MINER_SHARE)
     return out
 
 
@@ -521,8 +526,10 @@ def score_trading(
     if history.n:
         max_core = CORE_CLAIM_MULTIPLE * history.core_fees[-1] * allowed
         max_outer = OUTER_CLAIM_MULTIPLE * history.outer_fees[-1] * allowed
-        claim_core = max_core * multiple_core
-        claim_outer = max_outer * multiple_outer
+        # No miner's claims may add up to more than the cap. Core counts first.
+        cap = MINER_CAP_SHARE * slice_value
+        claim_core = np.minimum(max_core * multiple_core, cap)
+        claim_outer = np.minimum(max_outer * multiple_outer, cap - claim_core)
         reserve = DUST_RESERVE_SHARE * float((max_core + max_outer).sum())
     else:
         claim_core = np.zeros(0)

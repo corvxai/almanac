@@ -28,6 +28,7 @@ from src.core.constants import VALIDATOR_LOOP  # noqa: E402
 from src.validator.market.constants import (  # noqa: E402
     BURN_UID,
     CORE_CLAIM_MULTIPLE,
+    MINER_CAP_SHARE,
     OUTER_CLAIM_MULTIPLE,
     TOTAL_MINER_ALPHA_PER_DAY,
 )
@@ -104,6 +105,8 @@ def check_invariants(result, weights, all_uids) -> None:
         ):
             assert np.all(paid <= multiple * fees + 1e-6), "a miner was paid more than the claim multiple of its fees"
     assert float(result.paid.sum()) <= result.slice_usd + 1e-6, "total paid exceeds the slice"
+    claimed = result.paid_core + result.paid_outer
+    assert np.all(claimed <= MINER_CAP_SHARE * result.slice_usd + 1e-6), "a miner was paid more than the per-miner cap"
     assert np.all(np.isfinite(result.paid)) and np.all(result.paid >= 0), "non-finite or negative paid amount"
     assert abs(sum(weights) - 1.0) < 1e-9, "weights do not sum to 1"
     assert len(weights) == len(all_uids), "weight vector does not match the UID list"

@@ -14,8 +14,10 @@ from src.validator.market.constants import (
     BURN_MIN_WEIGHT,
     BURN_UID,
     CORE_CLAIM_MULTIPLE,
+    DUST_MAX_MINER_SHARE,
     DUST_MIN_RATIO,
     DUST_RESERVE_SHARE,
+    MINER_CAP_SHARE,
     OUTER_CLAIM_MULTIPLE,
     SKILL_DECAY,
     SKILL_MEMORY_DAYS,
@@ -28,6 +30,18 @@ HOTKEYS = [f"hk{uid}" for uid in UIDS]
 SLICE = 5000.0
 
 _ids = itertools.count(1)
+
+
+@pytest.fixture(autouse=True)
+def no_miner_cap(monkeypatch):
+    """Most cases check one rule at a time on small slices, so the per-miner cap is off by default."""
+    monkeypatch.setattr(scoring, "MINER_CAP_SHARE", 1.0)
+
+
+@pytest.fixture
+def miner_cap(monkeypatch, no_miner_cap):
+    """Turn the per-miner cap back on at its real value."""
+    monkeypatch.setattr(scoring, "MINER_CAP_SHARE", MINER_CAP_SHARE)
 
 
 def fill(price, rate=0.05, notional=100.0, fee=None):
@@ -296,7 +310,8 @@ def _dust_case(days_since_last_trade):
 def test_a_miner_who_stops_keeps_dust_while_inside_the_lookback():
     result = _dust_case(2)  # last trade two days ago: not yesterday
     dust = dict(zip(result.uids, result.dust))
-    assert dust[2] == pytest.approx(DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 50.0)
+    # The only recipient gets the per-miner maximum, not the whole reserve.
+    assert dust[2] == pytest.approx(DUST_MAX_MINER_SHARE * DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 50.0)
     assert dust[1] == 0.0
     assert _dust_case(10).dust[result.uids.index(2)] > 0.0
 
@@ -314,6 +329,25 @@ def test_dust_needs_no_minimum_number_of_trades():
 def test_dust_needs_a_positive_edge():
     result = score([trade(1, 1, 50.0, 0.03), trade(2, 3, 5.0, -0.01)])
     assert float(result.dust.sum()) == 0.0
+
+
+def test_with_many_recipients_the_whole_reserve_is_shared():
+    trades = [trade(1, 1, 100.0, 0.03)] + [trade(uid, 3, 5.0, 0.01 * uid) for uid in range(2, 32)]
+    result = score(trades)
+    reserve = DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 100.0
+    assert int((result.dust > 0).sum()) == 30
+    assert float(result.dust.sum()) == pytest.approx(reserve)
+    assert float(result.dust.max()) < DUST_MAX_MINER_SHARE * reserve
+    assert float(result.dust[result.dust > 0].min() / result.dust.max()) == pytest.approx(DUST_MIN_RATIO)
+
+
+def test_no_number_of_recipients_pays_one_miner_more_than_the_maximum():
+    reserve = DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 100.0
+    for recipients in range(1, 25):
+        trades = [trade(1, 1, 100.0, 0.03)] + [trade(uid, 3, 5.0, 0.01 * uid) for uid in range(2, 2 + recipients)]
+        dust = score(trades).dust
+        assert float(dust.max()) <= DUST_MAX_MINER_SHARE * reserve + 1e-12
+        assert float(dust.sum()) <= reserve + 1e-12
 
 
 def test_dust_ranks_by_profit_not_by_edge():
@@ -337,7 +371,7 @@ def test_dust_is_ranked_by_decayed_pnl_from_the_minimum_ratio_to_one():
     dust = dict(zip(*(lambda r: (r.uids, r.dust))(score(trades))))
     assert dust[2] < dust[3] < dust[4]
     assert dust[2] / dust[4] == pytest.approx(DUST_MIN_RATIO)
-    assert dust[2] + dust[3] + dust[4] == pytest.approx(DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 100.0)
+    assert dust[4] == pytest.approx(DUST_MAX_MINER_SHARE * DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 100.0)
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +471,44 @@ def test_penalised_miners_get_no_dust_and_do_not_fund_it():
     result = score_without(trades, [2, 4])
     dust = dict(zip(result.uids, result.dust))
     assert dust[4] == 0.0
-    assert dust[3] == pytest.approx(DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 50.0)
+    assert dust[3] == pytest.approx(DUST_MAX_MINER_SHARE * DUST_RESERVE_SHARE * OUTER_CLAIM_MULTIPLE * 50.0)
+
+
+def test_one_miner_cannot_claim_more_than_the_cap(miner_cap):
+    cap = MINER_CAP_SHARE * SLICE
+    result = score([
+        trade(1, 1, 4000.0, 0.03, fills=[fill(0.50)]),   # core claim far above the cap
+        trade(2, 1, 100.0, 0.03),                          # small outer claim
+    ])
+    paid = paid_by_uid(result)
+    assert paid[1] == pytest.approx(cap)
+    assert paid[2] == pytest.approx(OUTER_CLAIM_MULTIPLE * 100.0)
+    assert result.burned_usd == pytest.approx(SLICE - cap - OUTER_CLAIM_MULTIPLE * 100.0)
+
+
+def test_the_cap_covers_core_and_outer_together_with_core_first(miner_cap):
+    cap = MINER_CAP_SHARE * SLICE
+    core_fees = 0.75 * cap / CORE_CLAIM_MULTIPLE         # core claim is 75% of the cap
+    result = score([
+        trade(1, 1, core_fees, 0.03, fills=[fill(0.50)]),
+        trade(1, 1, 4000.0, 0.03),                         # outer claim far above what is left
+    ])
+    assert result.paid_core[0] == pytest.approx(0.75 * cap)
+    assert result.paid_outer[0] == pytest.approx(0.25 * cap)
+
+
+def test_what_a_capped_miner_cannot_claim_goes_to_other_miners(miner_cap):
+    # Uncapped, the core claim would take the whole slice and the outer miner would get nothing.
+    trades = [trade(1, 1, 4000.0, 0.03, fills=[fill(0.50)]), trade(2, 1, 4000.0, 0.03)]
+    cap = MINER_CAP_SHARE * SLICE
+    paid = paid_by_uid(score(trades))
+    assert paid[1] == pytest.approx(cap)
+    assert paid[2] == pytest.approx(cap)
+
+
+def test_a_miner_under_the_cap_is_unaffected(miner_cap):
+    trades = [trade(1, 1, 100.0, 0.03, fills=[fill(0.50)]), trade(1, 1, 100.0, 0.03)]
+    assert paid_by_uid(score(trades))[1] == pytest.approx((CORE_CLAIM_MULTIPLE + OUTER_CLAIM_MULTIPLE) * 100.0)
 
 
 def test_core_and_outer_claims_use_their_own_multiple(monkeypatch):
