@@ -16,199 +16,93 @@ import numpy as np
 import requests
 from requests.auth import HTTPBasicAuth
 
-from ..constants import MINER_WEIGHT_PERCENTAGE, GENERAL_POOL_WEIGHT_PERCENTAGE, ENABLE_STATIC_WEIGHTING
-
-
 logger = logging.getLogger(__name__)
 
 _REQUEST_TIMEOUT_SECONDS = 60
 
 
-def build_epoch_scores_payload(miner_history, general_pool_history, miners_scores, general_pool_scores, miner_budget, general_pool_budget, all_hotkeys, weights) -> Dict[str, Any]:
+def build_epoch_scores_payload(result, all_hotkeys, weights) -> Dict[str, Any]:
     """
-    Convert scoring data into the epoch-scores API payload:
+    Convert a scoring result into the epoch-scores API payload:
     ``{"epoch": {...epoch_scores row}, "traders": [...epoch_trader_scores rows]}``.
-    
+
+    The payload keeps the keys the API already stores. General-pool fields are
+    sent as zero: the general pool is not scored.
+
     Args:
-        miner_history: History of miner performance data (epoch-based matrices)
-        general_pool_history: History of general pool performance data (epoch-based matrices)
-        miners_scores: Calculated scores for miners (from score_with_epochs)
-        general_pool_scores: Calculated scores for general pools (from score_with_epochs)
-        miner_budget: Budget allocated to miners
-        general_pool_budget: Budget allocated to general pools
-        all_hotkeys: List of all hotkeys for the miners
-        weights: List of final weights for all UIDs in the subnet
+        result: ``ScoringResult`` from ``score_trading`` for the epoch
+        all_hotkeys: List of all hotkeys, indexed by UID
+        weights: Final trading weights for all UIDs in the subnet, indexed by UID
     """
     try:
-        # Get current date for epoch
-        from datetime import timedelta, datetime, timezone
-        # The epoch we're scoring should be yesterday timezone UTC with 00:00:00
-        # (the API rejects any other date, so this must not follow the host timezone)
-        yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
-        epoch_date = datetime.combine(yesterday, datetime.min.time()).isoformat() + "Z"
-        
-        # Extract current epoch data from history matrices
-        # Current epoch is the last row in the matrices (index -1)
-        current_epoch_idx = miner_history["n_epochs"] - 1
-        
-        # Extract current epoch data for miners
-        miner_current_volume = miner_history["volume_prev"][current_epoch_idx] if miner_history["n_entities"] > 0 else np.array([])
-        miner_current_qualified = miner_history["qualified_prev"][current_epoch_idx] if miner_history["n_entities"] > 0 else np.array([])
-        miner_current_profit = miner_history["profit_prev"][current_epoch_idx] if miner_history["n_entities"] > 0 else np.array([])
-        miner_current_fees = miner_history["fees_prev"][current_epoch_idx] if miner_history["n_entities"] > 0 else np.array([])
-        miner_current_trades = miner_history["trade_counts"][current_epoch_idx] if miner_history["n_entities"] > 0 else np.array([])
-        miner_current_correct_trades = miner_history["correct_trade_counts"][current_epoch_idx] if miner_history["n_entities"] > 0 else np.array([])
+        # The epoch is the day that was scored. The API only accepts yesterday's
+        # (UTC) epoch, so a run that straddles midnight is rejected rather than
+        # stored under the wrong day.
+        epoch_date = f"{result.day.isoformat()}T00:00:00Z"
 
-        # Extract current epoch data for general pools
-        gp_current_volume = general_pool_history["volume_prev"][current_epoch_idx] if general_pool_history["n_entities"] > 0 else np.array([])
-        gp_current_qualified = general_pool_history["qualified_prev"][current_epoch_idx] if general_pool_history["n_entities"] > 0 else np.array([])
-        gp_current_profit = general_pool_history["profit_prev"][current_epoch_idx] if general_pool_history["n_entities"] > 0 else np.array([])
-        gp_current_fees = general_pool_history["fees_prev"][current_epoch_idx] if general_pool_history["n_entities"] > 0 else np.array([])
-        gp_current_trades = general_pool_history["trade_counts"][current_epoch_idx] if general_pool_history["n_entities"] > 0 else np.array([])
-        gp_current_correct_trades = general_pool_history["correct_trade_counts"][current_epoch_idx] if general_pool_history["n_entities"] > 0 else np.array([])
-        
-        # Calculate totals for current epoch (round to 2 decimal places for currency)
-        total_budget = round(float(miner_budget + general_pool_budget), 2)
-        total_volume = round(float(np.sum(miner_current_volume) + np.sum(gp_current_volume)), 2)
-        total_fees = round(float(np.sum(miner_current_fees) + np.sum(gp_current_fees)), 2)
-        total_payouts = round(float(np.sum(miners_scores.get('tokens', [])) + np.sum(general_pool_scores.get('tokens', []))), 2)
-        
-        # Calculate MP (Miner Pool) and GP (General Pool) breakdowns
-        mp_budget = round(float(miner_budget), 2)
-        gp_budget = round(float(general_pool_budget), 2)
-        mp_volume = round(float(np.sum(miner_current_volume)), 2)
-        gp_volume = round(float(np.sum(gp_current_volume)), 2)
-        mp_fees = round(float(np.sum(miner_current_fees)), 2)
-        gp_fees = round(float(np.sum(gp_current_fees)), 2)
-        mp_payouts = round(float(np.sum(miners_scores.get('tokens', []))), 2)
-        gp_payouts = round(float(np.sum(general_pool_scores.get('tokens', []))), 2)
-        
-        # Extract kappa values from the scoring results (round to 6 decimal places for ratios)
-        mp_kappa = round(float(miners_scores.get('kappa_bar', 0.0)), 6)
-        gp_kappa = round(float(general_pool_scores.get('kappa_bar', 0.0)), 6)
+        history = result.history
+        n = history.n
+        volume = history.volume[-1] if n else np.array([])
+        profit = history.pnl[-1] if n else np.array([])
+        counted_fees = history.fees[-1] if n else np.array([])
+        all_fees = history.all_fees[-1] if n else np.array([])
+        trades = history.trade_counts[-1] if n else np.array([])
+        correct = history.correct_trade_counts[-1] if n else np.array([])
+        paid = result.paid
 
-        if ENABLE_STATIC_WEIGHTING:
-            mp_weight_percentage = MINER_WEIGHT_PERCENTAGE
-            gp_weight_percentage = GENERAL_POOL_WEIGHT_PERCENTAGE
-        else:
-            mp_weight_percentage = round(float(miner_budget / total_budget), 6) if miner_budget > 0 and total_budget > 0 else 0.0
-            gp_weight_percentage = round(float(general_pool_budget / total_budget), 6) if general_pool_budget > 0 and total_budget > 0 else 0.0
-        
-        # Epoch-level data
+        mp_budget = round(float(np.sum(counted_fees)), 2)
+        mp_volume = round(float(np.sum(volume)), 2)
+        mp_fees = round(float(np.sum(all_fees)), 2)
+        mp_payouts = round(float(np.sum(paid)), 2)
+
         epoch_data = {
             "epoch_date": epoch_date,
-            "total_budget": total_budget,
+            "total_budget": mp_budget,
             "mp_budget": mp_budget,
-            "gp_budget": gp_budget,
-            "total_volume": total_volume,
+            "gp_budget": 0.0,
+            "total_volume": mp_volume,
             "mp_volume": mp_volume,
-            "gp_volume": gp_volume,
-            "total_fees": total_fees,
+            "gp_volume": 0.0,
+            "total_fees": mp_fees,
             "mp_fees": mp_fees,
-            "gp_fees": gp_fees,
-            "total_payouts": total_payouts,
+            "gp_fees": 0.0,
+            "total_payouts": mp_payouts,
             "mp_payouts": mp_payouts,
-            "gp_payouts": gp_payouts,
-            "mp_kappa": mp_kappa,
-            "gp_kappa": gp_kappa,
-            "mp_weight_percentage": mp_weight_percentage,
-            "gp_weight_percentage": gp_weight_percentage
+            "gp_payouts": 0.0,
+            "mp_kappa": 0.0,
+            "gp_kappa": 0.0,
+            "mp_weight_percentage": 1.0 if mp_budget > 0 else 0.0,
+            "gp_weight_percentage": 0.0,
         }
+
         traders = []
+        for i, miner_uid in enumerate(history.uids):
+            miner_uid = int(miner_uid)
+            current_volume = float(volume[i])
+            current_profit = float(profit[i])
+            account_id = history.account_map.get(miner_uid)
 
-        # Trader-level data for miners
-        miner_entity_ids = miners_scores.get('entity_ids', [])
-        miner_tokens = miners_scores.get('tokens', [])
-        miner_total_volume = miners_scores.get('total_volume', [])
-        miner_total_profit = miners_scores.get('total_profit', [])
-        miner_roi_trailing = miners_scores.get('roi_trailing', [])
-        
-        for i, miner_uid in enumerate(miner_entity_ids):
-            # Get current epoch data for this miner
-            current_volume = miner_current_volume[i] if i < len(miner_current_volume) else 0.0
-            current_qualified = miner_current_qualified[i] if i < len(miner_current_qualified) else 0.0
-            current_profit = miner_current_profit[i] if i < len(miner_current_profit) else 0.0
-            current_fees = miner_current_fees[i] if i < len(miner_current_fees) else 0.0
-            current_trades = int(miner_current_trades[i]) if i < len(miner_current_trades) else 0
-            current_correct_trades = int(miner_current_correct_trades[i]) if i < len(miner_current_correct_trades) else 0
-
-            # Calculate current epoch ROI
-            current_roi = current_profit / current_qualified if current_qualified > 0 else 0.0
-            
-            # Get miner hotkey - all_hotkeys is a list where index = UID
-            miner_hotkey = all_hotkeys[miner_uid] if miner_uid < len(all_hotkeys) else None
-
-            # Get account ID from account map
-            account_id = miner_history["account_map"][miner_uid] if miner_uid in miner_history["account_map"] else None
-
-            subnet_weight = weights[miner_uid] if miner_uid < len(weights) else 0.0
-            
             trader_data = {
                 "epoch_date": epoch_date,
                 "account_id": int(account_id) if account_id is not None else None,
-                "miner_uid": int(miner_uid),
-                "miner_hotkey": miner_hotkey,
-                "is_general_pool": False,  # Miners are not general pool traders
-                "num_predictions": current_trades,
-                "num_correct_predictions": current_correct_trades,
-                "volume": round(float(current_volume), 2),
-                "qualified_volume": round(float(current_qualified), 2),
-                "fees": round(float(current_fees), 2),
-                "pnl": round(float(current_profit), 2),
-                "roi": round(float(current_roi), 6),
-                "payout": round(float(miner_tokens[i]) if i < len(miner_tokens) else 0.0, 2),
-                "subnet_weight": round(float(subnet_weight), 6)
+                "miner_uid": miner_uid,
+                "miner_hotkey": all_hotkeys[miner_uid] if 0 <= miner_uid < len(all_hotkeys) else None,
+                "is_general_pool": False,
+                "num_predictions": int(trades[i]),
+                "num_correct_predictions": int(correct[i]),
+                "volume": round(current_volume, 2),
+                "qualified_volume": round(current_volume, 2),
+                "fees": round(float(all_fees[i]), 2),
+                "pnl": round(current_profit, 2),
+                "roi": round(current_profit / current_volume, 6) if current_volume > 0 else 0.0,
+                "payout": round(float(paid[i]), 2),
+                "subnet_weight": round(float(weights[miner_uid]), 6) if 0 <= miner_uid < len(weights) else 0.0,
             }
             if account_id is not None:
                 traders.append(trader_data)
             else:
                 logger.warning(f"No account ID found for miner trader: {trader_data}")
-                continue
-        
-        # Trader-level data for general pools
-        gp_entity_ids = general_pool_scores.get('entity_ids', [])
-        gp_tokens = general_pool_scores.get('tokens', [])
-        gp_total_volume = general_pool_scores.get('total_volume', [])
-        gp_total_profit = general_pool_scores.get('total_profit', [])
-        gp_roi_trailing = general_pool_scores.get('roi_trailing', [])
-        
-        for i, pool_id in enumerate(gp_entity_ids):
-            # Get current epoch data for this pool
-            current_volume = gp_current_volume[i] if i < len(gp_current_volume) else 0.0
-            current_qualified = gp_current_qualified[i] if i < len(gp_current_qualified) else 0.0
-            current_profit = gp_current_profit[i] if i < len(gp_current_profit) else 0.0
-            current_fees = gp_current_fees[i] if i < len(gp_current_fees) else 0.0
-            current_trades = int(gp_current_trades[i]) if i < len(gp_current_trades) else 0
-            current_correct_trades = int(gp_current_correct_trades[i]) if i < len(gp_current_correct_trades) else 0
 
-            # Calculate current epoch ROI
-            current_roi = current_profit / current_qualified if current_qualified > 0 else 0.0
-            
-            # Get account ID from account map
-            account_id = general_pool_history["account_map"][pool_id] if pool_id in general_pool_history["account_map"] else None
-            
-            trader_data = {
-                "epoch_date": epoch_date,
-                "account_id": int(account_id) if account_id is not None else None,
-                "miner_uid": None,  # General pools don't have miner UIDs
-                "miner_hotkey": None,
-                "is_general_pool": True,
-                "num_predictions": current_trades,
-                "num_correct_predictions": current_correct_trades,
-                "volume": round(float(current_volume), 2),
-                "qualified_volume": round(float(current_qualified), 2),
-                "fees": round(float(current_fees), 2),
-                "pnl": round(float(current_profit), 2),
-                "roi": round(float(current_roi), 6),
-                "payout": round(float(gp_tokens[i]) if i < len(gp_tokens) else 0.0, 2),
-                "subnet_weight": 0.0 # always 0 for general pool
-            }
-            if account_id is not None:
-                traders.append(trader_data)
-            else:
-                logger.warning(f"No account ID found for general pool trader: {trader_data}")
-                continue
-        
         return {"epoch": epoch_data, "traders": traders}
 
     except Exception as e:
@@ -217,12 +111,7 @@ def build_epoch_scores_payload(miner_history, general_pool_history, miners_score
 
 
 def log_scores_to_api(
-    miner_history,
-    general_pool_history,
-    miners_scores,
-    general_pool_scores,
-    miner_budget,
-    general_pool_budget,
+    result,
     all_hotkeys,
     weights,
     *,
@@ -236,16 +125,7 @@ def log_scores_to_api(
     Returns the API's ``data`` object (``created`` is False when the epoch was
     already stored). Raises on HTTP or API errors.
     """
-    payload = build_epoch_scores_payload(
-        miner_history,
-        general_pool_history,
-        miners_scores,
-        general_pool_scores,
-        miner_budget,
-        general_pool_budget,
-        all_hotkeys,
-        weights,
-    )
+    payload = build_epoch_scores_payload(result, all_hotkeys, weights)
 
     hotkey = keypair.ss58_address
     signature = f"0x{keypair.sign(hotkey).hex()}"

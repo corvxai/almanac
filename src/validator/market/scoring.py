@@ -1,95 +1,63 @@
 """
-Almanac Market Scoring v2
+Almanac Market scoring (trading track)
 
-DESIGN
-------
-The old mechanism solved a two-phase convex program (Phase 1 maximise routed
-volume s.t. budget; Phase 2 redistribute toward ROI) with an endogenous price
-kappa acting as the exchange rate between qualified flow and token budget.
+RULE
+----
+Every run recomputes from trade history and pays the last complete UTC day's
+claims: core claims first, outer claims from what is left of the trading slice.
 
-That is a correct way to trace the volume/ROI Pareto frontier, but it needs a
-solver, a price, a ramp, an entropy smoother, retention floors and a dust
-constraint just to stay feasible and non-cliffy.
+    s_f          = min(1, 100 * CORE_SHARE_M * rate_f * min(p_f, 1 - p_f))       per buy fill
+    edge_t       = sum_k decay^k PnL_t[D-k] / sum_k decay^k Vol_t[D-k]           (k < SKILL_MEMORY_DAYS)
+    multiple_t   = clip((edge_t - SKILL_RAMP_BOTTOM) / (SKILL_RAMP_TOP - SKILL_RAMP_BOTTOM), 0, 1)
+    claim_t      = CLAIM_MULTIPLE_t * fees_t[D] * multiple_t
 
-This version keeps the frontier and drops the machinery.
+t is the tier (core or outer) and D the last complete UTC day. A position's
+core share is the fee-weighted average of its buy fills' shares; its fees, PnL
+and volume are split core / outer by that share. Volume is the full amount
+bought, even if part of the position was sold early. A position without usable
+fill data is fully outer.
 
-    score_i  =  volume_share_i ** ALPHA  *  pnl_share_i ** (1 - ALPHA)
+Miners that fail the profile check are left out before anything is paid, so
+their claims do not use up the slice. Each remaining miner's claims are limited
+to MINER_CAP_SHARE of the slice, core first. Dust then comes off the slice first, for
+miners with a positive record who traded recently but not on day D. Core claims
+are then paid, scaled together if they exceed what remains; outer claims share
+the rest. Anything unclaimed goes to BURN_UID.
 
-A weighted geometric mean of two normalised objectives is a Cobb-Douglas
-utility: maximising it over the allocation simplex lands on the Pareto frontier
-of (routed volume, PnL), and ALPHA slides along that frontier. ALPHA = 1 is a
-pure pro-rata fee rebate, ALPHA = 0 is pure skill. No solver, no price, no
-cliff.
-
-Both axes are ADDITIVE (decayed volume, decayed positive PnL). That makes the
-score invariant to splitting one book across k identities: the exponents sum
-to 1, so k entities holding (v/k, p/k) score exactly what one entity holding
-(v, p) does. Volume uses the same exponential memory as the edge gate and
-dust ranking, so a steady daily cadence outranks an equal monthly total
-dumped in one burst when both show up today. An earlier draft used a shrunk
-ROI estimate ("edge") as the skill axis; the per-entity shrinkage constant
-made splitting strictly profitable (sum of P/(V/k + S) grows with k), so it
-was replaced with raw PnL share. The residual benefit of splitting is
-escaping the per-entity concentration cap, which is bounded at plain
-pro-rata and priced by UID registration.
-
-BUDGET
-------
-Per pool, per epoch:  B = fees collected by that pool this epoch (1% of volume).
-    - dust reserve is taken off the top (small, bounded)
-    - the rest is distributed by score, subject to a per-trader concentration
-      cap and a fee-return floor
-    - when caps bind before the residual is exhausted, leftover budget is not
-      distributed and falls through to burn. Note the effective per-entity cap
-      is max(CONCENTRATION_CAP, CAP_RELAX_FACTOR / n_scoring), so with few
-      scorers total cap capacity can exceed the pool — the cap redistributes
-      rather than forcing burn in that regime.
-Only the final miner-pool weight boost is allowed to exceed fee budget
-(clamped so miner + general-pool weight never exceeds 1.0).
-
-TIERS
------
-    ACTIVE    traded this epoch, past build-up  -> full score
-    DORMANT   no trades this epoch, inside the inactivity window, positive
-              trailing edge                      -> ranked dust
-    INACTIVE  nothing in INACTIVITY_EPOCHS       -> zero
-
-The general pool is a separate track that is being retired: its history is
-still built for fee accounting and reporting, but scoring is disabled
-(ENABLE_GENERAL_POOL_SCORING) and it earns zero tokens.
-
-build_epoch_history() buckets the rolling UTC-day window; pass an explicit
-``as_of`` boundary so live scoring and historical replay share one definition.
+STATELESS
+---------
+Nothing is stored between runs. The same API data, metagraph and slice give
+every validator the same weights.
 """
 
 from __future__ import annotations
 
 import logging
-from collections import defaultdict
+import math
+from collections import Counter
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
 
 from .constants import (
     BURN_MIN_WEIGHT,
     BURN_UID,
-    CAP_RELAX_FACTOR,
-    CONCENTRATION_CAP,
+    CORE_CLAIM_MULTIPLE,
+    CORE_SHARE_M,
+    DUST_MAX_MINER_SHARE,
     DUST_MIN_RATIO,
     DUST_RESERVE_SHARE,
-    EDGE_DECAY,
-    ENABLE_GENERAL_POOL_SCORING,
-    FEE_FLOOR_MAX_POOL_SHARE,
-    FEE_FLOOR_MIN_ROI,
-    FEE_FLOOR_MULTIPLIER,
+    HYGIENE_MIN_FEE_RATIO,
+    HYGIENE_VOLUME_BUFFER_USD,
     INACTIVITY_EPOCHS,
-    MIN_EPOCH_VOLUME,
-    MIN_EPOCHS_FOR_ELIGIBILITY,
-    MIN_TRADES_FOR_ELIGIBILITY,
-    MINER_POOL_WEIGHT_BOOST_PERCENTAGE,
-    PARETO_ALPHA,
-    ROLLING_HISTORY_IN_DAYS,
+    MINER_CAP_SHARE,
+    OUTER_CLAIM_MULTIPLE,
+    SKILL_DECAY,
+    SKILL_MEMORY_DAYS,
+    SKILL_RAMP_BOTTOM,
+    SKILL_RAMP_TOP,
     SKIP_METAGRAPH_MINER_ALIGNMENT,
     U16_QUANT_FLOOR,
 )
@@ -97,118 +65,6 @@ from .constants import (
 logger = logging.getLogger(__name__)
 
 AsOf = Optional[Union[datetime, date]]
-
-
-# ---------------------------------------------------------------------------
-# Core primitives
-# ---------------------------------------------------------------------------
-
-def _decayed(matrix: np.ndarray, decay: float) -> np.ndarray:
-    """Exponentially decayed column sums, most recent epoch at weight 1.0."""
-    n_epochs = matrix.shape[0]
-    if n_epochs == 0:
-        return np.zeros(matrix.shape[1])
-    weights = decay ** np.arange(n_epochs - 1, -1, -1.0)
-    return weights @ matrix
-
-
-def compute_pnl(history: Dict[str, Any]) -> np.ndarray:
-    """
-    Decayed, non-negative PnL per entity — the skill mass in the score.
-
-    PnL is additive, so pnl_share (unlike a per-entity ROI estimate) cannot be
-    inflated by splitting one book across identities. Negative-PnL traders get
-    exactly zero, which zeroes their whole score — but it arrives as a limit
-    rather than a cliff, so no entropy smoothing is needed.
-    """
-    return np.maximum(_decayed(history["profit_prev"], EDGE_DECAY), 0.0)
-
-
-def compute_volume_memory(history: Dict[str, Any]) -> np.ndarray:
-    """
-    Decayed volume per entity — the presence mass in the score.
-
-    Same decay as PnL / edge. Active traders must still trade today to be
-    eligible; among those who do, trailing cadence outranks a one-day burst.
-    """
-    return _decayed(history["volume_prev"], EDGE_DECAY)
-
-
-def compute_edge(history: Dict[str, Any]) -> np.ndarray:
-    """
-    Decayed PnL / decayed volume per entity. Used for the fee-floor gate and
-    diagnostics only — never inside the score, where a ratio would reintroduce
-    small-sample ROI outliers.
-    """
-    pnl = _decayed(history["profit_prev"], EDGE_DECAY)
-    vol = compute_volume_memory(history)
-    return np.maximum(pnl, 0.0) / np.maximum(vol, 1.0)
-
-
-def pareto_score(volume: np.ndarray, pnl: np.ndarray, alpha: float | None = None) -> np.ndarray:
-    """Cobb-Douglas blend of normalised volume share and normalised PnL share."""
-    alpha = PARETO_ALPHA if alpha is None else alpha
-    v_tot, p_tot = volume.sum(), pnl.sum()
-    if v_tot <= 0 or p_tot <= 0:
-        return np.zeros_like(volume)
-    v_share = volume / v_tot
-    p_share = pnl / p_tot
-    return (v_share ** alpha) * (p_share ** (1.0 - alpha))
-
-
-def _project_to_budget(
-    shares: np.ndarray,
-    total: float,
-    floors: np.ndarray,
-    cap_fraction: float,
-    max_iter: int = 64,
-) -> np.ndarray:
-    """
-    Distribute `total` proportional to `shares`, respecting per-entity floors and
-    a per-entity cap, by water-filling.
-
-    Starts at floors (scaled to fit if needed), then allocates the residual
-    proportional to shares with per-entity headroom up to the cap. By
-    construction ``0 <= sum(alloc) <= total``. Undistributable mass (when caps
-    bind before the residual is exhausted) is left on the table for burn.
-    """
-    n = shares.size
-    if n == 0 or total <= 0:
-        return np.zeros(n)
-
-    shares = np.maximum(np.nan_to_num(shares), 0.0)
-    n_scoring = max(int(np.sum(shares > 0)), 1)
-    cap = max(float(cap_fraction), CAP_RELAX_FACTOR / n_scoring) * total
-    cap = min(cap, total)
-    floors = np.clip(np.nan_to_num(floors), 0.0, cap)
-    if floors.sum() > total:
-        floors = floors * (total / floors.sum())
-
-    # Floors first so a simultaneous cap+floor pin cannot overshoot the budget.
-    alloc = floors.copy()
-    remaining = float(total - alloc.sum())
-    free = np.ones(n, dtype=bool)
-
-    for _ in range(max_iter):
-        if remaining <= 1e-12:
-            break
-        headroom = np.where(free, cap - alloc, 0.0)
-        free = free & (headroom > 1e-12)
-        w = np.where(free, shares, 0.0)
-        if w.sum() <= 0:
-            break
-
-        add = remaining * w / w.sum()
-        over = free & (add > headroom + 1e-9)
-        if not over.any():
-            alloc = alloc + add
-            break
-
-        alloc = np.where(over, cap, alloc)
-        free = free & ~over
-        remaining = float(total - alloc.sum())
-
-    return alloc
 
 
 def utc_epoch_boundary(as_of: AsOf = None) -> datetime:
@@ -229,326 +85,137 @@ def utc_epoch_boundary(as_of: AsOf = None) -> datetime:
 
 
 # ---------------------------------------------------------------------------
-# Tiers
+# Parsing
 # ---------------------------------------------------------------------------
 
-def classify_entities(history: Dict[str, Any], edge: np.ndarray, allow_dust: bool):
-    """Return boolean masks (active, dormant) for the current epoch."""
-    n = history["n_entities"]
-    if n == 0:
-        empty = np.zeros(0, dtype=bool)
-        return empty, empty
-
-    trades = history["trade_counts"]
-    volume = history["volume_prev"]
-    n_epochs = history["n_epochs"]
-    cur = n_epochs - 1
-
-    epochs_traded = np.sum(trades > 0, axis=0)
-    total_trades = np.sum(trades, axis=0)
-    built_up = (epochs_traded >= MIN_EPOCHS_FOR_ELIGIBILITY) & (
-        total_trades >= MIN_TRADES_FOR_ELIGIBILITY
-    )
-
-    lookback = max(1, INACTIVITY_EPOCHS)
-    recent = np.any(trades[max(0, n_epochs - lookback):, :] > 0, axis=0)
-
-    traded_now = volume[cur] >= MIN_EPOCH_VOLUME
-
-    active = built_up & traded_now
-    dormant = built_up & recent & ~traded_now & (edge > 0) if allow_dust else np.zeros(n, dtype=bool)
-    return active, dormant
+def _num(raw: Any) -> Optional[float]:
+    """A finite float, or None when the value is missing or not a number."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) else None
 
 
-def dust_allocations(history: Dict[str, Any], dormant: np.ndarray, pnl: np.ndarray, reserve: float) -> np.ndarray:
-    """
-    Rank dormant miners by their trailing quality and pay a linear ramp of dust
-    from DUST_MIN_RATIO (worst) to 1.0 (best). Ranked rather than value-scaled
-    so a single outlier cannot flatten everyone else's dusting to nothing.
-    """
-    n = dormant.size
-    out = np.zeros(n)
-    idx = np.flatnonzero(dormant)
-    if idx.size == 0 or reserve <= 0:
-        return out
-
-    v_mem = compute_volume_memory(history)
-    quality = pareto_score(v_mem[idx], pnl[idx])
-    if quality.sum() <= 0:
-        quality = np.ones(idx.size)
-
-    order = np.argsort(np.argsort(quality))  # 0 = worst
-    pct = order / max(idx.size - 1, 1)
-    ramp = DUST_MIN_RATIO + (1.0 - DUST_MIN_RATIO) * pct
-
-    out[idx] = reserve * ramp / ramp.sum()
-    return out
-
-
-# ---------------------------------------------------------------------------
-# Pool scoring
-# ---------------------------------------------------------------------------
-
-def score_pool(history: Dict[str, Any], budget: float, allow_dust: bool, verbose: bool = False) -> Dict[str, Any]:
-    """Score one pool for the current epoch. Returns tokens (alpha) per entity."""
-    n = history["n_entities"]
-    if n == 0 or budget <= 0:
-        return {
-            "entity_ids": history.get("entity_ids", []),
-            "tokens": np.zeros(n),
-            "scores": np.zeros(n),
-            "edge": np.zeros(n),
-            "active": np.zeros(n, dtype=bool),
-            "dormant": np.zeros(n, dtype=bool),
-            "distributed": 0.0,
-            "undistributed": float(max(budget, 0.0)),
-        }
-
-    cur = history["n_epochs"] - 1
-    epoch_fees = history["fees_prev"][cur]
-
-    edge = compute_edge(history)
-    pnl = compute_pnl(history)
-    v_mem = compute_volume_memory(history)
-    active, dormant = classify_entities(history, edge, allow_dust)
-
-    # --- dust reserve off the top ------------------------------------------
-    reserve = DUST_RESERVE_SHARE * budget if dormant.any() else 0.0
-    dust = dust_allocations(history, dormant, pnl, reserve)
-    active_pool = budget - dust.sum()
-
-    # --- Pareto score over active traders ----------------------------------
-    scores = np.zeros(n)
-    if active.any():
-        scores[active] = pareto_score(v_mem[active], pnl[active])
-
-    # --- fee-return floors --------------------------------------------------
-    floors = np.zeros(n)
-    eligible_floor = active & (edge >= FEE_FLOOR_MIN_ROI)
-    floors[eligible_floor] = FEE_FLOOR_MULTIPLIER * epoch_fees[eligible_floor]
-    max_floor = FEE_FLOOR_MAX_POOL_SHARE * active_pool
-    if floors.sum() > max_floor > 0:
-        floors *= max_floor / floors.sum()
-
-    tokens = _project_to_budget(scores, active_pool, floors, CONCENTRATION_CAP)
-    tokens = tokens + dust
-
-    distributed = float(tokens.sum())
-    if verbose:
-        msg = (
-            f"  budget={budget:,.2f}  active={int(active.sum())}  dormant={int(dormant.sum())}  "
-            f"dust={dust.sum():,.2f}  distributed={distributed:,.2f}  "
-            f"undistributed={budget - distributed:,.2f}"
-        )
-        print(msg)
-        logger.info(msg.strip())
-
-    return {
-        "entity_ids": history["entity_ids"],
-        "tokens": tokens,
-        "scores": scores,
-        "edge": edge,
-        "active": active,
-        "dormant": dormant,
-        "distributed": distributed,
-        "undistributed": float(budget - distributed),
-    }
-
-
-def build_epoch_history(
-    trading_history: List[Dict[str, Any]],
-    all_uids: List[int],
-    all_hotkeys: List[str],
-    is_miner_pool: bool,
-    target_epoch_idx: int = None,
-    as_of: AsOf = None,
-) -> Dict[str, Any]:
-    """
-    Bucket settled trades into (epoch, entity) matrices.
-
-    Carried over from the v1 mechanism with two changes: defensive .get()
-    lookups, and trades flagged by the local hygiene rules (fee underpayment,
-    off-Almanac position top-ups) now count their losses against profit_prev
-    even though their volume is excluded — see the comment at the flagged
-    branch below.
-
-    ``as_of`` is the exclusive end of the window (floored to 00:00 UTC). The
-    trailing ``ROLLING_HISTORY_IN_DAYS`` calendar days before that boundary are
-    scored. Pass it explicitly for historical replay and so a single scoring
-    run does not drift across midnight mid-computation.
-
-    ``target_epoch_idx`` is retained for older call sites: when ``as_of`` is
-    omitted it selects the exclusive boundary so epoch ``k`` of a live-built
-    history is replayed against a full trailing window ending on that day,
-    rather than a truncated ``k+1``-day matrix.
-    """
-    if as_of is not None:
-        today = utc_epoch_boundary(as_of)
-    elif target_epoch_idx is not None:
-        today = utc_epoch_boundary(None) - timedelta(
-            days=ROLLING_HISTORY_IN_DAYS - 1 - int(target_epoch_idx)
-        )
+def _completed_day(raw: Any) -> Optional[date]:
+    """UTC calendar day of a ``completed_at`` value, or None when it cannot be read."""
+    if isinstance(raw, datetime):
+        moment = raw
+    elif isinstance(raw, str) and raw:
+        try:
+            moment = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
     else:
-        today = utc_epoch_boundary(None)
-
-    start_date = today - timedelta(days=ROLLING_HISTORY_IN_DAYS)
-    n_epochs = ROLLING_HISTORY_IN_DAYS
-    epoch_dates = [(start_date + timedelta(days=i)).date() for i in range(n_epochs)]
-
-    entity_set = set()
-    epoch_trades = defaultdict(list)
-    miner_profiles: Dict[int, str] = {}
-    account_map: Dict[Any, Any] = {}
-
-    for trade in trading_history:
-        if trade.get("account_id") is None or not trade.get("is_completed"):
-            continue
-
-        completed = trade.get("completed_at")
-        if not completed:
-            continue
-        if isinstance(completed, str):
-            completed = datetime.fromisoformat(completed.replace("Z", "+00:00"))
-        trade_date = completed.date()
-        if trade_date < epoch_dates[0] or trade_date >= today.date():
-            continue
-        epoch_idx = (trade_date - epoch_dates[0]).days
-        if epoch_idx >= n_epochs:
-            continue
-
-        account_id = trade["account_id"]
-
-        if is_miner_pool:
-            if trade.get("is_general_pool"):
-                continue
-            miner_id = trade.get("miner_id")
-            miner_hotkey = trade.get("miner_hotkey")
-            if miner_id is None or miner_hotkey is None:
-                continue
-            if not SKIP_METAGRAPH_MINER_ALIGNMENT and (
-                miner_id not in all_uids
-                or miner_id >= len(all_hotkeys)
-                or all_hotkeys[miner_id] != miner_hotkey
-            ):
-                continue
-            entity_id = miner_id
-            if trade.get("is_reward_eligible"):
-                pid = str(trade.get("profile_id", "")).lower()
-                if miner_id not in miner_profiles:
-                    miner_profiles[miner_id] = pid
-                elif pid not in miner_profiles[miner_id].split(","):
-                    miner_profiles[miner_id] += f",{pid}"
-                account_map.setdefault(entity_id, account_id)
-        else:
-            if not trade.get("is_general_pool"):
-                continue
-            entity_id = trade["profile_id"]
-            account_map.setdefault(entity_id, account_id)
-
-        entity_set.add(entity_id)
-        epoch_trades[epoch_idx].append((entity_id, trade))
-
-    entity_ids = sorted(entity_set, key=str)
-    entity_map = {eid: i for i, eid in enumerate(entity_ids)}
-    n = len(entity_ids)
-
-    shape = (n_epochs, n)
-    volume_prev = np.zeros(shape)
-    qualified_prev = np.zeros(shape)
-    unqualified_prev = np.zeros(shape)
-    profit_prev = np.zeros(shape)
-    fees_prev = np.zeros(shape)
-    trade_counts = np.zeros(shape)
-    correct_trade_counts = np.zeros(shape)
-
-    for epoch_idx, rows in epoch_trades.items():
-        for entity_id, trade in rows:
-            j = entity_map[entity_id]
-
-            volume = float(trade.get("volume") or 0.0)
-            expected_volume = float(trade.get("expected_volume") or 0.0)
-            actual_fees = float(trade.get("actual_fees") or 0.0)
-            expected_fees = float(trade.get("expected_fees") or 0.0)
-            pnl = float(trade.get("pnl") or 0.0)
-            is_correct = bool(trade.get("is_correct"))
-            eligible = bool(trade.get("is_reward_eligible"))
-
-            hygiene_flagged = False
-            # Position was topped up outside Almanac ($5 rounding buffer).
-            if eligible and volume > expected_volume and abs(volume - expected_volume) > 5:
-                eligible = False
-                hygiene_flagged = True
-            # Underpaid fees (10% buffer).
-            if eligible and expected_fees > 0 and actual_fees < expected_fees:
-                if (actual_fees / expected_fees) < 0.9:
-                    eligible = False
-                    hygiene_flagged = True
-
-            # Fees are always collected — they fund the pool regardless.
-            fees_prev[epoch_idx, j] += actual_fees
-
-            if eligible and actual_fees > 0:
-                volume_prev[epoch_idx, j] += volume
-                if is_correct:
-                    qualified_prev[epoch_idx, j] += volume - actual_fees
-                    correct_trade_counts[epoch_idx, j] += 1
-                else:
-                    unqualified_prev[epoch_idx, j] += volume
-                profit_prev[epoch_idx, j] += pnl
-                trade_counts[epoch_idx, j] += 1
-            elif hygiene_flagged:
-                # Trades the trader made ineligible post-hoc (external top-up,
-                # underpaid fees) still count their LOSSES against PnL —
-                # otherwise flipping a losing trade ineligible censors the loss
-                # out of the skill signal. Wins stay uncounted; volume and
-                # trade counts stay excluded. Trades that arrive ineligible
-                # from the API are untouched.
-                profit_prev[epoch_idx, j] += min(pnl, 0.0)
-
-    return {
-        "volume_prev": volume_prev,
-        "qualified_prev": qualified_prev,
-        "unqualified_prev": unqualified_prev,
-        "profit_prev": profit_prev,
-        "fees_prev": fees_prev,
-        "trade_counts": trade_counts,
-        "correct_trade_counts": correct_trade_counts,
-        "entity_ids": entity_ids,
-        "entity_map": entity_map,
-        "epoch_dates": [str(d) for d in epoch_dates],
-        "n_epochs": n_epochs,
-        "n_entities": n,
-        "miner_profiles": miner_profiles,
-        "account_map": account_map,
-    }
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    try:
+        return moment.astimezone(timezone.utc).date()
+    except (OverflowError, ValueError):
+        return None
 
 
-def pool_epoch_fees(history: Dict[str, Any]) -> float:
-    """Fees generated by a pool in its current epoch — this pool's budget."""
-    if history["n_entities"] == 0 or history["n_epochs"] == 0:
-        return 0.0
-    return float(np.sum(history["fees_prev"][history["n_epochs"] - 1]))
+def core_share(price: float, rate: float) -> float:
+    """Core share of one buy fill at ``price`` in a market with taker fee ``rate``."""
+    return min(1.0, 100.0 * CORE_SHARE_M * rate * min(price, 1.0 - price))
 
 
-def score_miners(
-    all_uids: List[int],
-    all_hotkeys: List[str],
-    trading_history: List[Dict[str, Any]],
-    current_epoch_budget: float = None,
-    verbose: bool = False,
-    target_epoch_idx: int = None,
-    as_of: AsOf = None,
-):
+def position_core_share(buy_fills: Any) -> Tuple[float, int]:
+    """Fee-weighted core share of a position, and how many of its fills were unusable.
+
+    Each fill is ``{price, notional, fee, taker_fee_rate}``. A fill needs a
+    price strictly between 0 and 1 and a positive notional. A fill whose fee
+    rate is unknown counts with a share of zero. Fills are weighted by fee, or
+    by notional when no fill carries a fee. No usable fill means a share of 0.
     """
-    Drop-in replacement for the v1 entry point. Same signature, same 6-tuple.
+    if not isinstance(buy_fills, list) or not buy_fills:
+        return 0.0, 0
+    usable: List[Tuple[float, float, float]] = []  # share, fee, notional
+    bad = 0
+    for fill in buy_fills:
+        if not isinstance(fill, dict):
+            bad += 1
+            continue
+        price = _num(fill.get("price"))
+        notional = _num(fill.get("notional"))
+        if price is None or not 0.0 < price < 1.0 or notional is None or notional <= 0.0:
+            bad += 1
+            continue
+        raw_rate = fill.get("taker_fee_rate")
+        rate = _num(raw_rate)
+        if raw_rate is not None and (rate is None or rate < 0.0):
+            bad += 1
+            continue
+        fee = _num(fill.get("fee"))
+        share = core_share(price, rate) if rate is not None else 0.0
+        usable.append((share, fee if fee is not None and fee > 0.0 else 0.0, notional))
+    if not usable:
+        return 0.0, bad
+    by_fee = any(fee > 0.0 for _, fee, _ in usable)
+    total = sum(fee if by_fee else notional for _, fee, notional in usable)
+    if total <= 0.0:
+        return 0.0, bad
+    weighted = sum(share * (fee if by_fee else notional) for share, fee, notional in usable)
+    return min(max(weighted / total, 0.0), 1.0), bad
 
-    `current_epoch_budget` is the *subnet* emission budget and is not used for
-    distribution — each pool's distributable budget is the fees that pool
-    generated. It is retained because calculate_weights needs it as the
-    denominator when converting tokens to on-chain weight.
 
-    Pass ``as_of`` (UTC day boundary) so both pools share one pinned window.
+def amount_bought(volume: float, buy_fills: Any) -> float:
+    """What a position cost in total, never less than the reported ``volume``.
+
+    The API reports the cost of what is still held, which drops when part of a
+    position is sold. The buy fills keep the full amount, so profit is measured
+    against everything that was bought.
     """
+    if not isinstance(buy_fills, list):
+        return volume
+    notionals = (_num(fill.get("notional")) for fill in buy_fills if isinstance(fill, dict))
+    return max(volume, sum(n for n in notionals if n is not None and n > 0.0))
+
+
+# ---------------------------------------------------------------------------
+# History
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DailyHistory:
+    """Per-miner daily totals over SKILL_MEMORY_DAYS, oldest day first. Columns follow ``uids``."""
+
+    uids: List[int]
+    dates: List[date]
+    core_fees: np.ndarray  # [days, n] counted fees x core share
+    outer_fees: np.ndarray  # [days, n] counted fees x (1 - core share)
+    core_pnl: np.ndarray  # [days, n]
+    outer_pnl: np.ndarray  # [days, n]
+    core_volume: np.ndarray  # [days, n]
+    outer_volume: np.ndarray  # [days, n]
+    all_fees: np.ndarray  # [days, n] fees on every aligned trade, counted or not
+    trade_counts: np.ndarray  # [days, n] counted positions
+    correct_trade_counts: np.ndarray  # [days, n]
+    miner_profiles: Dict[int, str] = field(default_factory=dict)
+    account_map: Dict[int, Any] = field(default_factory=dict)
+    skipped: Dict[str, int] = field(default_factory=dict)
+
+    @property
+    def n(self) -> int:
+        return len(self.uids)
+
+    @property
+    def fees(self) -> np.ndarray:
+        return self.core_fees + self.outer_fees
+
+    @property
+    def pnl(self) -> np.ndarray:
+        return self.core_pnl + self.outer_pnl
+
+    @property
+    def volume(self) -> np.ndarray:
+        return self.core_volume + self.outer_volume
+
+
+def _normalise_trades(trading_history: Any) -> List[Any]:
     if trading_history is None:
         raise ValueError("trading_history is required")
     if isinstance(trading_history, dict):
@@ -557,265 +224,336 @@ def score_miners(
         trading_history = trading_history["data"]
     if not isinstance(trading_history, list):
         raise ValueError(f"trading_history must be a list, got {type(trading_history)}")
+    return trading_history
+
+
+def _dedupe(trades: Iterable[Any], skipped: Counter) -> List[Dict[str, Any]]:
+    """Drop non-object records and repeated ``position_id`` values, keeping the last."""
+    by_id: Dict[str, Dict[str, Any]] = {}
+    without_id: List[Dict[str, Any]] = []
+    for trade in trades:
+        if not isinstance(trade, dict):
+            skipped["not_an_object"] += 1
+            continue
+        position_id = trade.get("position_id")
+        if position_id is None:
+            without_id.append(trade)
+            continue
+        if isinstance(position_id, bool) or not isinstance(position_id, (int, str)):
+            skipped["bad_position_id"] += 1
+            continue
+        key = str(position_id)  # 7 and "7" are the same position
+        if key in by_id:
+            skipped["duplicate_position_id"] += 1
+        by_id[key] = trade
+    return list(by_id.values()) + without_id
+
+
+def build_daily_history(
+    trading_history: Any,
+    all_uids: List[int],
+    all_hotkeys: List[str],
+    as_of: AsOf = None,
+) -> DailyHistory:
+    """Bucket completed miner positions into per-UID daily core and outer totals.
+
+    A position counts when its ``miner_id`` and ``miner_hotkey`` match the
+    metagraph, the API marks it reward-eligible, it passes both hygiene flags
+    and it has a positive fee and volume. A position flagged by hygiene, or
+    reported with no volume, earns nothing, but a loss on it still counts
+    against PnL so the loss cannot be removed from the skill signal.
+
+    Records that cannot be read (bad numbers, bad timestamps, duplicates) are
+    skipped and counted in ``skipped``.
+    """
+    skipped: Counter = Counter()
+    trades = _dedupe(_normalise_trades(trading_history), skipped)
+
+    boundary = utc_epoch_boundary(as_of)
+    start = (boundary - timedelta(days=SKILL_MEMORY_DAYS)).date()
+    dates = [start + timedelta(days=i) for i in range(SKILL_MEMORY_DAYS)]
+    uid_set = set(all_uids)
+
+    cells: Dict[int, Dict[int, List[float]]] = {}
+    miner_profiles: Dict[int, str] = {}
+    account_map: Dict[int, Any] = {}
+
+    for trade in trades:
+        if trade.get("account_id") is None or not trade.get("is_completed"):
+            continue
+        if trade.get("is_general_pool"):
+            continue
+        miner_id = trade.get("miner_id")
+        miner_hotkey = trade.get("miner_hotkey")
+        if not isinstance(miner_id, int) or isinstance(miner_id, bool) or miner_hotkey is None:
+            continue
+
+        day = _completed_day(trade.get("completed_at"))
+        if day is None:
+            skipped["bad_timestamp"] += 1
+            continue
+        idx = (day - start).days
+        if not 0 <= idx < SKILL_MEMORY_DAYS:
+            continue
+
+        if not SKIP_METAGRAPH_MINER_ALIGNMENT and (
+            miner_id not in uid_set
+            or not 0 <= miner_id < len(all_hotkeys)
+            or all_hotkeys[miner_id] != miner_hotkey
+        ):
+            continue
+        if miner_id == BURN_UID:
+            skipped["burn_uid"] += 1
+            continue
+
+        fees = _num(trade.get("actual_fees"))
+        volume = _num(trade.get("volume"))
+        raw_pnl = trade.get("pnl")
+        pnl = 0.0 if raw_pnl is None else _num(raw_pnl)
+        if fees is None or fees < 0.0:
+            skipped["bad_fee"] += 1
+            continue
+        if volume is None or volume < 0.0:
+            skipped["bad_volume"] += 1
+            continue
+        if pnl is None:
+            skipped["bad_pnl"] += 1
+            continue
+
+        eligible = trade.get("is_reward_eligible") is True
+        if eligible:
+            pid = str(trade.get("profile_id", "")).lower()
+            if miner_id not in miner_profiles:
+                miner_profiles[miner_id] = pid
+            elif pid not in miner_profiles[miner_id].split(","):
+                miner_profiles[miner_id] += f",{pid}"
+            account_map.setdefault(miner_id, trade["account_id"])
+
+        flagged = False
+        if eligible:
+            # A missing expectation counts as 0, as it always has. One that is
+            # present but unreadable makes the hygiene check meaningless.
+            raw_expected = (trade.get("expected_volume"), trade.get("expected_fees"))
+            expected = [0.0 if raw is None else _num(raw) for raw in raw_expected]
+            if expected[0] is None or expected[1] is None:
+                skipped["bad_expected_value"] += 1
+                continue
+            expected_volume, expected_fees = expected
+            # Position was topped up outside Almanac.
+            if volume - expected_volume > HYGIENE_VOLUME_BUFFER_USD:
+                flagged = True
+            # Underpaid fees.
+            elif expected_fees > 0.0 and fees / expected_fees < HYGIENE_MIN_FEE_RATIO:
+                flagged = True
+
+        share, bad_fills = position_core_share(trade.get("buy_fills"))
+        if bad_fills:
+            skipped["unusable_fill"] += bad_fills
+
+        # core_fees, outer_fees, core_pnl, outer_pnl, core_vol, outer_vol, all_fees, count, correct
+        cell = cells.setdefault(miner_id, {}).setdefault(idx, [0.0] * 9)
+        cell[6] += fees
+        if eligible and not flagged and fees > 0.0 and volume <= 0.0:
+            skipped["zero_volume"] += 1
+            flagged = True
+        if eligible and not flagged and fees > 0.0:
+            cell[0] += share * fees
+            cell[1] += (1.0 - share) * fees
+            cell[2] += share * pnl
+            cell[3] += (1.0 - share) * pnl
+            bought = amount_bought(volume, trade.get("buy_fills"))
+            cell[4] += share * bought
+            cell[5] += (1.0 - share) * bought
+            cell[7] += 1
+            cell[8] += 1 if pnl > 0.0 else 0
+        elif flagged:
+            loss = min(pnl, 0.0)
+            cell[2] += share * loss
+            cell[3] += (1.0 - share) * loss
+
+    uids = sorted(cells)
+    mats = [np.zeros((SKILL_MEMORY_DAYS, len(uids))) for _ in range(9)]
+    for j, uid in enumerate(uids):
+        for idx, cell in cells[uid].items():
+            for k in range(9):
+                mats[k][idx, j] = cell[k]
+
+    return DailyHistory(
+        uids=uids,
+        dates=dates,
+        core_fees=mats[0],
+        outer_fees=mats[1],
+        core_pnl=mats[2],
+        outer_pnl=mats[3],
+        core_volume=mats[4],
+        outer_volume=mats[5],
+        all_fees=mats[6],
+        trade_counts=mats[7],
+        correct_trade_counts=mats[8],
+        miner_profiles=miner_profiles,
+        account_map=account_map,
+        skipped=dict(skipped),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Rule
+# ---------------------------------------------------------------------------
+
+def _decay_weights() -> np.ndarray:
+    return SKILL_DECAY ** np.arange(SKILL_MEMORY_DAYS - 1, -1, -1.0)
+
+
+def compute_edge(pnl: np.ndarray, volume: np.ndarray) -> np.ndarray:
+    """Decayed PnL / decayed volume on the last day, per miner. Zero where there is no volume."""
+    w = _decay_weights()
+    num, den = w @ pnl, w @ volume
+    return np.divide(num, den, out=np.zeros_like(num), where=den > 0)
+
+
+def skill_multiple(edge: np.ndarray) -> np.ndarray:
+    """0 below SKILL_RAMP_BOTTOM, rising in a straight line to 1 at SKILL_RAMP_TOP."""
+    return np.clip((edge - SKILL_RAMP_BOTTOM) / (SKILL_RAMP_TOP - SKILL_RAMP_BOTTOM), 0.0, 1.0)
+
+
+def dust_allocations(history: DailyHistory, reserve: float, allowed: np.ndarray) -> np.ndarray:
+    """Dust per miner for the last day.
+
+    A miner receives dust when it is ``allowed``, has a counted trade within
+    INACTIVITY_EPOCHS, did not trade on the last day, and has a positive decayed
+    edge. Recipients are ranked by decayed PnL and paid a linear ramp from 1.0
+    (best) down to DUST_MIN_RATIO (worst), so one outlier cannot flatten everyone
+    else's dust. The best-ranked miner gets at most DUST_MAX_MINER_SHARE of the
+    reserve: with few recipients the rest of the reserve is not paid out.
+    """
+    out = np.zeros(history.n)
+    if history.n == 0 or reserve <= 0:
+        return out
+    lookback = max(1, INACTIVITY_EPOCHS)
+    recent = np.any(history.trade_counts[-lookback:] > 0, axis=0)
+    traded_now = history.trade_counts[-1] > 0
+    edge = compute_edge(history.pnl, history.volume)
+    idx = np.flatnonzero(allowed & recent & ~traded_now & (edge > 0))
+    if idx.size == 0:
+        return out
+    quality = (_decay_weights() @ history.pnl)[idx]
+    below_best = idx.size - 1 - np.argsort(np.argsort(quality, kind="stable"), kind="stable")  # 0 = best
+    ramp = 1.0 - (1.0 - DUST_MIN_RATIO) * below_best / max(idx.size - 1, 1)
+    out[idx] = reserve * ramp / max(ramp.sum(), 1.0 / DUST_MAX_MINER_SHARE)
+    return out
+
+
+def settle(
+    claim_core: np.ndarray,
+    claim_outer: np.ndarray,
+    dust: np.ndarray,
+    slice_usd: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Dust first, then core claims, then outer claims from what remains. Returns the paid amounts."""
+    dust_total = float(dust.sum())
+    if dust_total > slice_usd > 0:
+        dust = dust * (slice_usd / dust_total)
+    elif slice_usd <= 0:
+        dust = np.zeros_like(dust)
+    remaining = max(slice_usd - float(dust.sum()), 0.0)
+
+    core_total = float(claim_core.sum())
+    paid_core = claim_core * (remaining / core_total) if core_total > remaining else claim_core.copy()
+    remaining = max(remaining - float(paid_core.sum()), 0.0)
+
+    outer_total = float(claim_outer.sum())
+    paid_outer = claim_outer * (remaining / outer_total) if outer_total > remaining else claim_outer.copy()
+    return dust, paid_core, paid_outer
+
+
+@dataclass
+class ScoringResult:
+    history: DailyHistory
+    day: date  # the day whose claims are paid
+    edge_core: np.ndarray  # [n]
+    edge_outer: np.ndarray  # [n]
+    multiple_core: np.ndarray  # [n]
+    multiple_outer: np.ndarray  # [n]
+    claim_core: np.ndarray  # [n] dollars
+    claim_outer: np.ndarray  # [n]
+    dust: np.ndarray  # [n]
+    paid_core: np.ndarray  # [n]
+    paid_outer: np.ndarray  # [n]
+    slice_usd: float
+
+    @property
+    def uids(self) -> List[int]:
+        return self.history.uids
+
+    @property
+    def paid(self) -> np.ndarray:
+        return self.paid_core + self.paid_outer + self.dust
+
+    @property
+    def burned_usd(self) -> float:
+        return max(self.slice_usd - float(self.paid.sum()), 0.0)
+
+
+def score_trading(
+    all_uids: List[int],
+    all_hotkeys: List[str],
+    trading_history: Any,
+    slice_usd: float,
+    as_of: AsOf = None,
+    find_penalised: Optional[Callable[[Dict[int, str]], Iterable[int]]] = None,
+) -> ScoringResult:
+    """Compute the dollars each miner is paid for the last complete UTC day.
+
+    ``slice_usd`` is the trading slice of daily emission in dollars. Pass
+    ``as_of`` so every step of one run shares the same UTC day boundary.
+    ``find_penalised`` takes the profile ids seen per UID and returns the UIDs
+    to leave out. They are paid nothing and their claims free up the slice.
+    """
     if all_uids is None or all_hotkeys is None:
         raise ValueError("all_uids and all_hotkeys are required")
+    slice_value = _num(slice_usd)
+    if slice_value is None or slice_value <= 0.0:
+        raise ValueError(f"slice_usd must be a positive finite number, got {slice_usd!r}")
 
-    # One pinned boundary for both pools — never call datetime.now() twice.
-    if as_of is not None:
-        boundary = utc_epoch_boundary(as_of)
-    elif target_epoch_idx is not None:
-        boundary = utc_epoch_boundary(None) - timedelta(
-            days=ROLLING_HISTORY_IN_DAYS - 1 - int(target_epoch_idx)
-        )
+    history = build_daily_history(trading_history, all_uids, all_hotkeys, as_of=as_of)
+    penalised = set(find_penalised(history.miner_profiles)) if find_penalised else set()
+    allowed = np.array([uid not in penalised for uid in history.uids], dtype=bool)
+    edge_core = compute_edge(history.core_pnl, history.core_volume)
+    edge_outer = compute_edge(history.outer_pnl, history.outer_volume)
+    multiple_core = skill_multiple(edge_core)
+    multiple_outer = skill_multiple(edge_outer)
+
+    if history.n:
+        max_core = CORE_CLAIM_MULTIPLE * history.core_fees[-1] * allowed
+        max_outer = OUTER_CLAIM_MULTIPLE * history.outer_fees[-1] * allowed
+        # No miner's claims may add up to more than the cap. Core counts first.
+        cap = MINER_CAP_SHARE * slice_value
+        claim_core = np.minimum(max_core * multiple_core, cap)
+        claim_outer = np.minimum(max_outer * multiple_outer, cap - claim_core)
+        reserve = DUST_RESERVE_SHARE * float((max_core + max_outer).sum())
     else:
-        boundary = utc_epoch_boundary(None)
+        claim_core = np.zeros(0)
+        claim_outer = np.zeros(0)
+        reserve = 0.0
+    dust = dust_allocations(history, reserve, allowed)
+    dust, paid_core, paid_outer = settle(claim_core, claim_outer, dust, slice_value)
 
-    miner_history = build_epoch_history(
-        trading_history, all_uids, all_hotkeys, True, as_of=boundary
-    )
-    general_pool_history = build_epoch_history(
-        trading_history, all_uids, all_hotkeys, False, as_of=boundary
-    )
+    if history.skipped:
+        logger.warning("Trade records skipped while building history: %s", dict(sorted(history.skipped.items())))
 
-    miner_budget = pool_epoch_fees(miner_history)
-    gp_budget = pool_epoch_fees(general_pool_history)
-
-    if verbose:
-        msg = f"Epoch fees — miner: {miner_budget:,.2f}  general: {gp_budget:,.2f}"
-        print(msg)
-        logger.info(msg)
-        print("Miner pool:")
-    miners_scores = score_pool(miner_history, miner_budget, allow_dust=True, verbose=verbose)
-    if verbose:
-        gp_msg = "General pool:" + ("" if ENABLE_GENERAL_POOL_SCORING else " (scoring disabled)")
-        print(gp_msg)
-        logger.info(gp_msg)
-    # Passing a zero budget yields a correctly-shaped all-zero result, so the
-    # return contract and downstream reporting are unchanged when disabled.
-    general_pool_scores = score_pool(
-        general_pool_history,
-        gp_budget if ENABLE_GENERAL_POOL_SCORING else 0.0,
-        allow_dust=False,
-        verbose=verbose,
-    )
-
-    return (
-        miner_history,
-        general_pool_history,
-        miners_scores,
-        general_pool_scores,
-        miner_budget,
-        gp_budget,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Reporting
-# ---------------------------------------------------------------------------
-
-def print_pool_table(
-    history: Dict[str, Any],
-    scores: Dict[str, Any] | None,
-    budget: float,
-    label: str,
-    top_n: int | None = None,
-) -> None:
-    """Per-trader breakdown used by the validator and the scoring simulator."""
-    n = history["n_entities"]
-    if n == 0:
-        print(f"\n--- {label} --- (no entities)")
-        return
-
-    from tabulate import tabulate
-
-    cur = history["n_epochs"] - 1
-    vol_m = history["volume_prev"]
-    pnl_m = history["profit_prev"]
-    fee_m = history["fees_prev"]
-    trd_m = history["trade_counts"]
-
-    rows: List[List[Any]] = []
-    for j, eid in enumerate(history["entity_ids"]):
-        tv = float(vol_m[:, j].sum())
-        tp = float(pnl_m[:, j].sum())
-        ev = float(vol_m[cur, j])
-        ep = float(pnl_m[cur, j])
-        ef = float(fee_m[cur, j])
-        et = int(trd_m[cur, j])
-        tokens = float(scores["tokens"][j]) if scores is not None else 0.0
-        if scores is not None:
-            tier = "active" if scores["active"][j] else ("dust" if scores["dormant"][j] else "gated")
-            edge = float(scores["edge"][j])
-        else:
-            tier = "-"
-            edge = (tp / tv) if tv > 0 else 0.0
-
-        rows.append([
-            str(eid),
-            tier,
-            int(np.sum(trd_m[:, j] > 0)),
-            int(trd_m[:, j].sum()),
-            f"${tv:,.0f}",
-            f"${tp:,.2f}",
-            f"{(tp / tv * 100) if tv else 0:.2f}%",
-            f"{edge * 100:.2f}%",
-            et,
-            f"${ev:,.0f}",
-            f"${ep:,.2f}",
-            f"{(ep / ev * 100) if ev else 0:.2f}%",
-            f"${ef:,.2f}",
-            f"{tokens:,.2f}",
-            f"{(tokens / budget * 100) if budget > 0 else 0:.2f}%",
-            f"{tokens / ef:.2f}x" if ef > 0 else "-",
-        ])
-
-    if scores is not None:
-        rows.sort(key=lambda r: -float(str(r[13]).replace(",", "")))
-    else:
-        rows.sort(key=lambda r: -float(str(r[4]).replace("$", "").replace(",", "") or 0))
-    if top_n:
-        rows = rows[:top_n]
-
-    print(f"\n--- {label} (budget ${budget:,.2f}) ---")
-    print(tabulate(rows, headers=[
-        "ID", "Tier", "Eps", "Preds", "30d Vol", "30d PnL", "30d ROI",
-        "Edge", "Ep Preds", "Ep Vol", "Ep PnL", "Ep ROI", "Ep Fees",
-        "Earnings", "Share", "vs Fees",
-    ], tablefmt="grid", stralign="right"))
-
-
-def print_pool_stats(
-    miner_history: Dict[str, Any],
-    general_pool_history: Dict[str, Any],
-    include_current_epoch: bool = False,
-    miner_scores: Dict[str, Any] = None,
-    general_pool_scores: Dict[str, Any] = None,
-) -> None:
-    """Pool summaries for validator stdout (same shape as the scoring simulator)."""
-    miner_budget = pool_epoch_fees(miner_history) if include_current_epoch else 0.0
-    gp_budget = pool_epoch_fees(general_pool_history) if include_current_epoch else 0.0
-    if include_current_epoch:
-        print_pool_table(miner_history, miner_scores, miner_budget, "MINER POOL")
-        if ENABLE_GENERAL_POOL_SCORING:
-            print_pool_table(general_pool_history, general_pool_scores, gp_budget, "GENERAL POOL")
-        if MINER_POOL_WEIGHT_BOOST_PERCENTAGE > 0 and miner_scores is not None:
-            print(
-                f"* Miner weights are boosted by {MINER_POOL_WEIGHT_BOOST_PERCENTAGE:.0%} "
-                "after token allocation; applied factor and any clip against "
-                "remaining emission are logged with WEIGHTS."
-            )
-    else:
-        print_pool_table(miner_history, None, 0.0, "MINER POOL (trailing)")
-        if ENABLE_GENERAL_POOL_SCORING:
-            print_pool_table(general_pool_history, None, 0.0, "GENERAL POOL (trailing)")
-
-
-def print_mechanism_diagnostics(
-    miner_history: Dict[str, Any],
-    miners_scores: Dict[str, Any],
-    miner_budget: float,
-) -> None:
-    """Compact v2 health checks — mirrors the simulator diagnostics block."""
-    print("\n--- MECHANISM DIAGNOSTICS ---")
-    print(
-        f"alpha={PARETO_ALPHA}  pnl_decay={EDGE_DECAY}  "
-        f"cap={CONCENTRATION_CAP:.0%} (relax {CAP_RELAX_FACTOR}x)\n"
-        f"fee_floor={FEE_FLOOR_MULTIPLIER:.0%} (gate roi>={FEE_FLOOR_MIN_ROI:.2%})  "
-        f"dust_reserve={DUST_RESERVE_SHARE:.1%}  "
-        f"inactivity={INACTIVITY_EPOCHS} epochs"
-    )
-
-    tokens = miners_scores["tokens"]
-    active = miners_scores["active"]
-    dormant = miners_scores["dormant"]
-    n = miner_history["n_entities"]
-    gated = n - int(active.sum()) - int(dormant.sum())
-    print(
-        f"\nTiers: active={int(active.sum())}  dust={int(dormant.sum())}  "
-        f"gated/inactive={gated}  total={n}"
-    )
-    print(f"Paid (tokens > 0): {int(np.sum(tokens > 0))}")
-
-    dist = float(miners_scores["distributed"])
-    burned = float(miners_scores["undistributed"])
-    print(
-        f"\nBudget: ${miner_budget:,.2f}  distributed ${dist:,.2f} "
-        f"({(dist / miner_budget * 100) if miner_budget else 0:.1f}%)  "
-        f"burned ${burned:,.2f}"
-    )
-    if dist > miner_budget + 1e-6:
-        print(f"  WARNING: budget overrun by ${dist - miner_budget:,.6f}")
-    else:
-        print("Budget constraint: OK")
-
-    n_scoring = max(int(np.sum(miners_scores["scores"] > 0)), 1)
-    cap_eff = max(CONCENTRATION_CAP, CAP_RELAX_FACTOR / n_scoring)
-    if miner_budget > 0 and tokens.size:
-        top = float(tokens.max() / miner_budget)
-        n_at_cap = int(np.sum(tokens / miner_budget >= cap_eff - 1e-6))
-        print(
-            f"Concentration: top share {top:.2%}, effective cap {cap_eff:.2%} "
-            f"({n_scoring} scoring), {n_at_cap} at cap"
-        )
-        if n_at_cap >= max(3, n_scoring // 2):
-            print(
-                "  NOTE: cap is binding for most payees — payouts are flattening. "
-                "Raise CAP_RELAX_FACTOR or lower CONCENTRATION_CAP deliberately."
-            )
-
-    edge = miners_scores["edge"]
-    live = edge[active | dormant]
-    if live.size:
-        print(
-            f"Edge (decayed ROI): zero={int(np.sum(live <= 0))}  "
-            f"below floor gate={int(np.sum((live > 0) & (live < FEE_FLOOR_MIN_ROI)))}  "
-            f"median={np.median(live[live > 0]) * 100 if np.any(live > 0) else 0:.2f}%  "
-            f"max={live.max() * 100:.2f}%"
-        )
-
-    if dormant.any():
-        d = np.sort(tokens[dormant])[::-1]
-        print(
-            f"Dust: {d.size} miners, total ${d.sum():,.2f}, "
-            f"range ${d.min():,.4f}-${d.max():,.4f} "
-            f"(ratio {d.min() / d.max() if d.max() > 0 else 0:.2f}, target {DUST_MIN_RATIO})"
-        )
-        if np.any(d <= 0):
-            print("  WARNING: dormant miner scored zero dust")
-        else:
-            print("Dust floor: OK (no dormant miner at zero)")
-
-    cur = miner_history["n_epochs"] - 1
-    fees = miner_history["fees_prev"][cur]
-    floored = active & (miners_scores["edge"] >= FEE_FLOOR_MIN_ROI) & (fees > 0)
-    if floored.any():
-        ratio = tokens[floored] / fees[floored]
-        print(
-            f"Fee return (active, positive edge): min {ratio.min():.2f}x  "
-            f"median {np.median(ratio):.2f}x  max {ratio.max():.2f}x"
-        )
-
-    trd = miner_history["trade_counts"]
-    blocked = (
-        (np.sum(trd > 0, axis=0) < MIN_EPOCHS_FOR_ELIGIBILITY)
-        | (np.sum(trd, axis=0) < MIN_TRADES_FOR_ELIGIBILITY)
-    ) & (miner_history["volume_prev"][cur] > 0)
-    if blocked.any():
-        print(
-            f"Build-up gate: {int(blocked.sum())} miners traded this epoch but are "
-            f"still in build-up (paid ${fees[blocked].sum():,.2f} in fees, earned nothing)"
-        )
-
-    logger.info(
-        "Scoring v2: miner_budget=%.2f distributed=%.2f burned=%.2f "
-        "active=%d dust=%d gated=%d paid=%d",
-        miner_budget,
-        dist,
-        burned,
-        int(active.sum()),
-        int(dormant.sum()),
-        gated,
-        int(np.sum(tokens > 0)),
+    return ScoringResult(
+        history=history,
+        day=history.dates[-1],
+        edge_core=edge_core,
+        edge_outer=edge_outer,
+        multiple_core=multiple_core,
+        multiple_outer=multiple_outer,
+        claim_core=claim_core,
+        claim_outer=claim_outer,
+        dust=dust,
+        paid_core=paid_core,
+        paid_outer=paid_outer,
+        slice_usd=slice_value,
     )
 
 
@@ -824,117 +562,103 @@ def print_mechanism_diagnostics(
 # ---------------------------------------------------------------------------
 
 def calculate_weights(
-    miner_scores: Dict[str, Any],
-    gp_scores: Dict[str, Any],
-    total_epoch_budget: float,
-    miner_budget: float = 0.0,
-    general_pool_budget: float = 0.0,
-    miners_to_penalize: List[int] = None,
-    all_uids: List[int] = None,
+    result: ScoringResult,
+    all_uids: List[int],
     verbose: bool = False,
-    budget_share: float = 1.0,
 ) -> List[float]:
-    """
-    Convert token allocations to a market-slice weight vector.
+    """Each miner's weight is dollars paid / slice dollars; the rest goes to BURN_UID.
 
-    ``total_epoch_budget`` is the *market slice* (subnet emission × budget_share),
-    not the full subnet. An epoch that generates few fees emits proportionally
-    less of that slice and burns the rest. The miner-pool boost may lift
-    payouts above fee budget, but is clamped so miner + general-pool weight
-    never exceeds 1.0 (no all-or-nothing cliff). The blend step later scales
-    this vector by the same share so forecasting (or another mechanism) can
-    occupy the remainder — that reserved remainder is not BURN_UID.
+    The vector covers the trading slice only. The blend step scales it by the
+    market share, so the remainder reserved for other mechanisms is not
+    BURN_UID.
     """
-    miners_to_penalize = miners_to_penalize or []
-    all_uids = all_uids or []
+    if BURN_UID not in set(all_uids):
+        raise ValueError(f"BURN_UID ({BURN_UID}) is not in the metagraph; refusing to drop the burn remainder")
+    paid = result.paid
+    if not np.all(np.isfinite(paid)) or np.any(paid < 0):
+        raise ValueError("scoring produced a non-finite or negative paid amount")
 
     weights: Dict[int, float] = {}
-    if total_epoch_budget <= 0:
-        return [0.0] * len(all_uids)
-
-    entity_ids = list(miner_scores["entity_ids"])
-    if BURN_UID in entity_ids:
-        raise AssertionError(
-            f"BURN_UID ({BURN_UID}) collides with a scored entity id; "
-            "refusing to mix burn residual into a miner weight"
-        )
-
-    for uid, tok in zip(entity_ids, miner_scores["tokens"]):
-        if uid in miners_to_penalize:
+    for uid, amount in zip(result.uids, paid):
+        if uid == BURN_UID or amount <= 0:
             continue
-        weights[uid] = float(tok) / total_epoch_budget
-
+        weights[uid] = float(amount) / result.slice_usd
     miner_weight = sum(weights.values())
-    gp_weight = float(np.sum(gp_scores["tokens"])) / total_epoch_budget  # burned
-    pre_boost_weight = miner_weight
-    requested_factor = 1.0 + MINER_POOL_WEIGHT_BOOST_PERCENTAGE
-    applied_factor = 1.0
-    boost_tag = ""
-
-    # Partial boost up to the remaining headroom — avoids a hard cliff where
-    # one dollar of distributed volume suddenly drops the whole pool's boost.
-    if MINER_POOL_WEIGHT_BOOST_PERCENTAGE > 0 and miner_weight > 0:
-        room = max(1.0 - gp_weight, 0.0)
-        factor = min(requested_factor, room / miner_weight)
-        if factor > 1.0:
-            weights = {u: w * factor for u, w in weights.items()}
-            miner_weight = sum(weights.values())
-            applied_factor = factor
-            if factor + 1e-12 < requested_factor:
-                boost_tag = " (clipped)"
-        else:
-            boost_tag = " (no headroom)"
-
-    weights[BURN_UID] = weights.get(BURN_UID, 0.0) + max(1.0 - miner_weight, BURN_MIN_WEIGHT)
+    weights[BURN_UID] = max(1.0 - miner_weight, BURN_MIN_WEIGHT)
 
     vec = [weights.get(uid, 0.0) for uid in all_uids]
     total = sum(vec)
-    if total > 0:
-        vec = [w / total for w in vec]
+    vec = [w / total for w in vec]
 
     if verbose:
-        pre_usd = pre_boost_weight * total_epoch_budget
-        filled_usd = (miner_weight - pre_boost_weight) * total_epoch_budget
-        burn_usd = weights[BURN_UID] * total_epoch_budget
-        share = float(np.clip(budget_share, 0.0, 1.0))
-        implied_subnet = (total_epoch_budget / share) if share > 0 else total_epoch_budget
-        reserved_usd = implied_subnet - total_epoch_budget
-
-        def _factor_label(factor: float) -> str:
-            rounded = round(float(factor), 2)
-            return f"{rounded:.2f}x ({int(round((rounded - 1.0) * 100))}%)"
-
-        boost_msg = (
-            f"boost: configured={_factor_label(requested_factor)}  "
-            f"applied={_factor_label(applied_factor)}{boost_tag}  "
-            f"pre={pre_boost_weight:.4f} (${pre_usd:,.2f})  "
-            f"post={miner_weight:.4f}  "
-            f"filled=${filled_usd:,.2f}  "
-            f"emission=${total_epoch_budget:,.2f}"
-        )
-        share_msg = (
-            f"share: {share:.4f}  slice=${total_epoch_budget:,.2f}  "
-            f"subnet=${implied_subnet:,.2f}  "
-            f"reserved=${reserved_usd:,.2f} (other mechanisms at blend, not burn)"
-        )
-        print(boost_msg)
-        logger.info(boost_msg)
-        print(share_msg)
-        logger.info(share_msg)
-        nz = [w for w in vec if w > 0]
-        peak = max(nz) if nz else 0.0
-        smallest = min(nz) if nz else 0.0
+        nonzero = [w for w in vec if w > 0]
+        peak, smallest = max(nonzero), min(nonzero)
         msg = (
-            f"miner weight={miner_weight:.4f}  "
-            f"burn={weights[BURN_UID]:.4f} (${burn_usd:,.2f})  "
-            f"nonzero uids={len(nz)}  smallest/largest={smallest / peak if peak else 0:.2e} "
+            f"miner weight={miner_weight:.4f}  burn={weights[BURN_UID]:.4f}  "
+            f"nonzero uids={len(nonzero)}  smallest/largest={smallest / peak:.2e} "
             f"(u16 floor {U16_QUANT_FLOOR:.2e})"
         )
         print(msg)
         logger.info(msg)
-        if peak and smallest / peak < U16_QUANT_FLOOR:
+        if smallest / peak < U16_QUANT_FLOOR:
             warn = "WARNING: smallest emitted weight rounds to zero under u16 quantisation"
             print(f"  {warn}")
             logger.warning(warn)
-
     return vec
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
+
+def print_report(result: ScoringResult, top_n: Optional[int] = None) -> None:
+    """Per-miner table for the paid day plus totals."""
+    from tabulate import tabulate
+
+    h = result.history
+    rows = []
+    for j, uid in enumerate(h.uids):
+        fees = float(h.fees[-1, j])
+        paid = float(result.paid[j])
+        rows.append([
+            uid,
+            int(h.trade_counts[-1, j]),
+            f"${float(h.volume[-1, j]):,.0f}",
+            f"${float(h.core_fees[-1, j]):,.2f}",
+            f"${float(h.outer_fees[-1, j]):,.2f}",
+            f"{result.edge_core[j] * 100:.2f}%",
+            f"{result.edge_outer[j] * 100:.2f}%",
+            f"{result.multiple_core[j]:.2f}",
+            f"{result.multiple_outer[j]:.2f}",
+            f"${float(result.paid_core[j]):,.2f}",
+            f"${float(result.paid_outer[j]):,.2f}",
+            f"${float(result.dust[j]):,.2f}",
+            f"{paid / fees:.2f}x" if fees > 0 else "-",
+            paid,
+        ])
+    rows.sort(key=lambda r: -r[-1])
+    rows = [r[:-1] for r in rows]
+    if top_n:
+        rows = rows[:top_n]
+
+    print(f"\n--- TRADING SCORES (day {result.day}) ---")
+    if rows:
+        print(tabulate(rows, headers=[
+            "UID", "Trades", "Volume", "Core fees", "Outer fees", "Core edge", "Outer edge",
+            "Core x", "Outer x", "Core paid", "Outer paid", "Dust", "Paid/Fees",
+        ], tablefmt="grid", stralign="right"))
+    else:
+        print("(no miners)")
+
+    fees = float(h.fees[-1].sum()) if h.n else 0.0
+    core_fees = float(h.core_fees[-1].sum()) if h.n else 0.0
+    paid = float(result.paid.sum())
+    msg = (
+        f"Trading: counted fees=${fees:,.2f} (core ${core_fees:,.2f})  "
+        f"core claims=${float(result.claim_core.sum()):,.2f} paid=${float(result.paid_core.sum()):,.2f}  "
+        f"outer claims=${float(result.claim_outer.sum()):,.2f} paid=${float(result.paid_outer.sum()):,.2f}  "
+        f"dust=${float(result.dust.sum()):,.2f}  slice=${result.slice_usd:,.2f}  paid=${paid:,.2f}  "
+        f"burn share={result.burned_usd / result.slice_usd:.2%}  paid miners={int(np.sum(result.paid > 0))}"
+    )
+    print(msg)
+    logger.info(msg)

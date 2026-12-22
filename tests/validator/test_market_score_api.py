@@ -12,6 +12,7 @@ import pytest
 pytest.importorskip("bittensor")
 
 from src.validator.market import loop as market_loop  # noqa: E402
+from src.validator.market.constants import OUTER_CLAIM_MULTIPLE  # noqa: E402
 from src.validator.market.storage import score_api  # noqa: E402
 
 ENDPOINT = "https://api.example.test/api/v1/trading/epoch-scores"
@@ -36,64 +37,45 @@ class _Response:
         return self._body
 
 
-def _history(entity_values: Dict[str, list], account_map: Dict[Any, Any]) -> Dict[str, Any]:
-    n_entities = len(entity_values["volume"])
-    older = [0.0] * n_entities
-    return {
-        "n_epochs": 2,
-        "n_entities": n_entities,
-        "volume_prev": np.array([older, entity_values["volume"]]),
-        "qualified_prev": np.array([older, entity_values["qualified"]]),
-        "profit_prev": np.array([older, entity_values["profit"]]),
-        "fees_prev": np.array([older, entity_values["fees"]]),
-        "trade_counts": np.array([older, entity_values["trades"]]),
-        "correct_trade_counts": np.array([older, entity_values["correct"]]),
-        "account_map": account_map,
-    }
-
-
 def _scoring_inputs() -> Dict[str, Any]:
-    miner_history = _history(
-        {
-            "volume": [1000.0, 500.0],
-            "qualified": [800.0, 0.0],
-            "profit": [40.0, -5.0],
-            "fees": [10.0, 5.0],
-            "trades": [4, 2],
-            "correct": [3, 0],
-        },
-        # uid 2 has an account, uid 5 does not -> its row is skipped
-        {np.int64(2): np.int64(101)},
-    )
-    general_pool_history = _history(
-        {
-            "volume": [300.0],
-            "qualified": [300.0],
-            "profit": [30.0],
-            "fees": [3.0],
-            "trades": [1],
-            "correct": [1],
-        },
-        {"pool-a": 202},
-    )
-    return {
-        "miner_history": miner_history,
-        "general_pool_history": general_pool_history,
-        "miners_scores": {
-            "entity_ids": [np.int64(2), np.int64(5)],
-            "tokens": np.array([12.345, 1.0]),
-            "kappa_bar": 0.05,
-        },
-        "general_pool_scores": {
-            "entity_ids": ["pool-a"],
-            "tokens": np.array([7.5]),
-            "kappa_bar": 0.04,
-        },
-        "miner_budget": 60.0,
-        "general_pool_budget": 40.0,
-        "all_hotkeys": ["hk0", "hk1", "hk2", "hk3", "hk4", "hk5"],
-        "weights": np.array([0.0, 0.0, 0.25, 0.0, 0.0, 0.1]),
-    }
+    """A real scoring result for yesterday: uid 2 (profitable), uid 5 (losing), uid 3 (ineligible only)."""
+    from src.validator.market import scoring
+
+    as_of = datetime.now(timezone.utc)
+    hotkeys = [f"hk{uid}" for uid in range(64)]
+    yesterday_noon = (
+        as_of.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=12)
+    ).isoformat()
+
+    def trade(position_id: int, uid: int, fees: float, pnl: float, **extra: Any) -> Dict[str, Any]:
+        record = {
+            "position_id": position_id,
+            "account_id": 100 + uid,
+            "profile_id": f"0xp{uid}",
+            "miner_id": uid,
+            "miner_hotkey": hotkeys[uid],
+            "is_general_pool": False,
+            "is_completed": True,
+            "is_reward_eligible": True,
+            "completed_at": yesterday_noon,
+            "volume": fees * 100.0,
+            "expected_volume": fees * 100.0,
+            "actual_fees": fees,
+            "expected_fees": fees,
+            "pnl": pnl,
+        }
+        record.update(extra)
+        return record
+
+    trades = [
+        trade(1, 2, 6.0, 24.0),
+        trade(2, 2, 4.0, 16.0),
+        trade(3, 5, 5.0, -5.0),
+        trade(4, 3, 2.0, 9.0, is_reward_eligible=False),  # fee collected, nothing counted, no account row
+    ]
+    result = scoring.score_trading(list(range(64)), hotkeys, trades, 1000.0, as_of=as_of)
+    weights = np.asarray(scoring.calculate_weights(result, list(range(64))))
+    return {"result": result, "all_hotkeys": hotkeys, "weights": weights}
 
 
 def _call(monkeypatch: pytest.MonkeyPatch, response: _Response) -> Dict[str, Any]:
@@ -120,13 +102,16 @@ def test_payload_matches_table_rows_and_is_json_serializable() -> None:
     yesterday = datetime.now(timezone.utc).date() - timedelta(days=1)
     epoch = payload["epoch"]
     assert epoch["epoch_date"] == f"{yesterday.isoformat()}T00:00:00Z"
-    assert epoch["total_budget"] == 100.0
+    assert epoch["total_budget"] == 15.0  # counted fees
+    assert epoch["mp_budget"] == 15.0
     assert epoch["mp_volume"] == 1500.0
-    assert epoch["gp_volume"] == 300.0
-    assert epoch["total_fees"] == 18.0
-    assert epoch["mp_payouts"] == 13.35  # round(12.345 + 1.0, 2)
-    assert epoch["gp_payouts"] == 7.5
-    assert epoch["mp_kappa"] == 0.05
+    assert epoch["total_fees"] == 17.0  # every aligned trade's fee, counted or not
+    assert epoch["mp_payouts"] == OUTER_CLAIM_MULTIPLE * 10.0  # uid 2; uid 5 lost
+    assert epoch["mp_weight_percentage"] == 1.0
+    # The general pool is not scored; its fields stay in the payload as zero.
+    assert epoch["gp_budget"] == 0.0 and epoch["gp_volume"] == 0.0 and epoch["gp_fees"] == 0.0
+    assert epoch["gp_payouts"] == 0.0 and epoch["gp_weight_percentage"] == 0.0
+    assert epoch["mp_kappa"] == 0.0 and epoch["gp_kappa"] == 0.0
     assert set(epoch) == {
         "epoch_date", "total_budget", "mp_budget", "gp_budget",
         "total_volume", "mp_volume", "gp_volume",
@@ -135,28 +120,27 @@ def test_payload_matches_table_rows_and_is_json_serializable() -> None:
         "mp_kappa", "gp_kappa", "mp_weight_percentage", "gp_weight_percentage",
     }
 
-    miner_row, gp_row = payload["traders"]  # uid 5 has no account -> skipped
-    assert miner_row == {
+    winner, loser = payload["traders"]  # uid 3 has no account -> skipped
+    assert winner == {
         "epoch_date": epoch["epoch_date"],
-        "account_id": 101,
+        "account_id": 102,
         "miner_uid": 2,
         "miner_hotkey": "hk2",
         "is_general_pool": False,
-        "num_predictions": 4,
-        "num_correct_predictions": 3,
+        "num_predictions": 2,
+        "num_correct_predictions": 2,
         "volume": 1000.0,
-        "qualified_volume": 800.0,
+        "qualified_volume": 1000.0,
         "fees": 10.0,
         "pnl": 40.0,
-        "roi": 0.05,
-        "payout": 12.35,
-        "subnet_weight": 0.25,
+        "roi": 0.04,
+        "payout": OUTER_CLAIM_MULTIPLE * 10.0,
+        "subnet_weight": round(OUTER_CLAIM_MULTIPLE * 10.0 / 1000.0, 6),
     }
-    assert gp_row["account_id"] == 202
-    assert gp_row["is_general_pool"] is True
-    assert gp_row["miner_uid"] is None and gp_row["miner_hotkey"] is None
-    assert gp_row["payout"] == 7.5
-    assert gp_row["subnet_weight"] == 0.0
+    assert loser["miner_uid"] == 5 and loser["account_id"] == 105
+    assert loser["num_correct_predictions"] == 0
+    assert loser["pnl"] == -5.0 and loser["payout"] == 0.0 and loser["subnet_weight"] == 0.0
+    assert all(row["is_general_pool"] is False for row in payload["traders"])
 
 
 def test_posts_once_with_hotkey_basic_auth(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -215,3 +199,11 @@ def test_epoch_date_is_utc_yesterday_regardless_of_host_timezone(monkeypatch: py
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_epoch_date_is_the_day_that_was_scored() -> None:
+    inputs = _scoring_inputs()
+    inputs["result"].day = datetime(2026, 11, 26).date()
+    payload = score_api.build_epoch_scores_payload(**inputs)
+    assert payload["epoch"]["epoch_date"] == "2026-11-26T00:00:00Z"
+    assert all(row["epoch_date"] == "2026-11-26T00:00:00Z" for row in payload["traders"])
